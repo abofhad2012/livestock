@@ -660,6 +660,76 @@ def create_sale(
 
 
 # =========================
+# سداد الآجل
+# =========================
+def _same_payment(pay: Payment, *, tx_id, amount, method) -> bool:
+    return pay.transaction_id == tx_id and pay.amount == amount and pay.method == method
+
+
+@stock_writer
+def add_payment(*, farm, user, tx_id, amount, method=PaymentMethod.CASH, idempotency_key=None):
+    """
+    يسجل سدادًا على بيع آجل مرحّل.
+    - يقفل سجل العملية حتى لا يتجاوز سدادان متزامنان المتبقي.
+    - يرفض المبلغ الأكبر من المتبقي بدل قصّه بصمت.
+    - مفتاح منع التكرار يرجع السداد نفسه عند إعادة الطلب ويرفض البيانات المختلفة.
+    يرجع (السداد، created).
+    """
+    try:
+        tx_id = int(tx_id)
+    except (TypeError, ValueError):
+        raise ServiceError("not_found", "المعاملة غير موجودة.", status=404) from None
+    amt = _parse_money(amount, code="invalid_amount", label="المبلغ", allow_zero=False)
+    if method not in PaymentMethod.values:
+        method = PaymentMethod.CASH
+    key = (str(idempotency_key or "").strip() or None)
+    if key and len(key) > 64:
+        raise ServiceError("invalid_idempotency_key", "مفتاح منع التكرار أطول من المسموح.")
+
+    with db_transaction.atomic():
+        tx = _get_locked_tx(farm, tx_id)
+
+        if key:
+            existing = Payment.objects.filter(farm=farm, idempotency_key=key).first()
+            if existing:
+                if not _same_payment(existing, tx_id=tx_id, amount=amt, method=method):
+                    raise ServiceError(
+                        "idempotency_conflict",
+                        "تم استخدام مفتاح منع التكرار لسداد آخر ببيانات مختلفة.",
+                        status=409,
+                    )
+                return existing, False
+
+        if tx.status != TransactionStatus.POSTED or tx.tx_type != TransactionType.SALE or tx.is_return:
+            raise ServiceError("not_payable", "لا يمكن السداد إلا لعملية بيع مرحّلة.")
+        if tx.amount_due <= 0:
+            raise ServiceError("nothing_due", "لا يوجد مبلغ آجل على هذه العملية.")
+        if amt > tx.amount_due:
+            raise ServiceError(
+                "payment_exceeds_due",
+                f"المبلغ أكبر من المتبقي على العملية ({tx.amount_due} ر.س).",
+                extra={"due": str(tx.amount_due)},
+            )
+
+        pay = Payment.objects.create(
+            farm=farm,
+            transaction=tx,
+            counterparty=tx.counterparty,
+            date=timezone.localdate(),
+            amount=amt,
+            method=method,
+            idempotency_key=key,
+            created_by=user,
+        )
+    return pay, True
+
+
+def _has_collections(tx: Transaction) -> bool:
+    """سدادات لاحقة (تحصيل) غير الدفعة التلقائية المسجلة مع البيع."""
+    return tx.payments.exclude(notes=AUTO_SALE_PAYMENT_NOTE).exists()
+
+
+# =========================
 # الإلغاء والمرتجع
 # =========================
 def _stock_effect(tx: Transaction) -> dict[tuple[str, str], Decimal]:
@@ -721,6 +791,12 @@ def cancel_transaction(*, farm, tx_id) -> Transaction:
             raise ServiceError("not_posted", "لا يمكن الإلغاء إلا لعملية مرحّلة.")
         if not tx.is_return and _has_posted_return(tx):
             raise ServiceError("has_returns", "لهذه العملية مرتجع مرحّل. ألغِ المرتجع أولًا.")
+        if tx.tx_type == TransactionType.SALE and not tx.is_return and _has_collections(tx):
+            # الإلغاء يُخرج العملية من التقارير، فتختفي مبالغ حُصّلت فعلًا من العميل
+            raise ServiceError(
+                "has_collections",
+                "على هذه العملية سدادات محصّلة من العميل. لا يمكن إلغاؤها حتى لا تضيع المبالغ من التقارير.",
+            )
 
         _ensure_reversal_keeps_stock(farm, tx)
 

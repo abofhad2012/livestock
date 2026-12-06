@@ -4,7 +4,6 @@ from decimal import Decimal
 from urllib.parse import quote
 
 from django.contrib.auth.decorators import login_required, permission_required
-from django.db import transaction
 from django.db.models import Q, Sum
 from django.http import JsonResponse
 from django.utils import timezone
@@ -16,7 +15,6 @@ from .models import (
     Counterparty,
     CounterpartyType,
     LivestockClass,
-    Payment,
     PaymentMethod,
     PaymentMode,
     Transaction,
@@ -212,99 +210,6 @@ def api_clients_search(request):
 # =========================
 # Trader: Aging + WhatsApp Reminder
 # =========================
-@require_GET
-@login_required
-@permission_required("transactions.view_transaction", raise_exception=True)
-def api_ar_aging(request):
-    """
-    تقرير أعمار الديون (AR Aging) حسب العميل.
-    Buckets: current, 1-30, 31-60, 61-90, 90+
-    """
-    farm = _get_farm_for_user(request.user)
-    if not farm:
-        return JsonResponse({"ok": False, "error": "لا توجد منشأة (Farm)."}, status=400)
-
-    as_of = _parse_date(request.GET.get("as_of")) or timezone.localdate()
-
-    qs = (
-        Transaction.objects.filter(
-            farm=farm,
-            tx_type=TransactionType.SALE,
-            status=TransactionStatus.POSTED,
-            is_return=False,
-            amount_due__gt=0,
-        )
-        .select_related("counterparty")
-        .order_by("due_date", "date", "id")
-        .all()
-    )
-
-    def bucket(days_overdue: int) -> str:
-        if days_overdue <= 0:
-            return "current"
-        if days_overdue <= 30:
-            return "1_30"
-        if days_overdue <= 60:
-            return "31_60"
-        if days_overdue <= 90:
-            return "61_90"
-        return "90_plus"
-
-    items_map: dict = {}
-    totals = {
-        "current": Decimal("0"),
-        "1_30": Decimal("0"),
-        "31_60": Decimal("0"),
-        "61_90": Decimal("0"),
-        "90_plus": Decimal("0"),
-        "total": Decimal("0"),
-    }
-
-    for tx in qs:
-        cp = tx.counterparty
-        cp_id = cp.id if cp else None
-        cp_name = (cp.name if cp else (tx.customer_name or "عميل")).strip()
-        cp_phone = (cp.phone if (cp and cp.phone) else (tx.customer_phone or "")).strip()
-
-        key = cp_id if cp_id is not None else f"manual:{cp_phone or cp_name}"
-
-        due = tx.due_date or tx.date or as_of
-        days = (as_of - due).days
-        b = bucket(days)
-
-        amt = Decimal(tx.amount_due or 0)
-
-        if key not in items_map:
-            items_map[key] = {
-                "counterparty": {"id": cp_id, "name": cp_name, "phone": cp_phone},
-                "current": Decimal("0"),
-                "1_30": Decimal("0"),
-                "31_60": Decimal("0"),
-                "61_90": Decimal("0"),
-                "90_plus": Decimal("0"),
-                "total": Decimal("0"),
-                "invoices": 0,
-                "max_days_overdue": 0,
-                "min_due_date": None,
-            }
-
-        it = items_map[key]
-        it[b] += amt
-        it["total"] += amt
-        it["invoices"] += 1
-        if days > it["max_days_overdue"]:
-            it["max_days_overdue"] = days
-        if it["min_due_date"] is None or due < it["min_due_date"]:
-            it["min_due_date"] = due
-
-        totals[b] += amt
-        totals["total"] += amt
-
-    # ترتيب: الأكثر تأخرًا ثم الأعلى مبلغًا
-    items = list(items_map.values())
-    items.sort(key=lambda x: (x["max_days_overdue"], x["total"]), reverse=True)
-
-    # ✅ التغيير المهم: نرجّع أرقام بفاصلة
 @require_GET
 @login_required
 @permission_required("transactions.view_transaction", raise_exception=True)
@@ -776,45 +681,38 @@ def api_sale(request):
 @require_POST
 @login_required
 @permission_required("transactions.add_payment", raise_exception=True)
-@transaction.atomic
 def api_payment_add(request):
-    payload = json.loads(request.body.decode("utf-8") or "{}")
+    payload, bad = _read_json(request)
+    if bad:
+        return bad
+
     farm = _get_farm_for_user(request.user)
     if not farm:
         return JsonResponse({"ok": False, "error": "لا توجد منشأة (Farm)."}, status=400)
 
-    tx_id = int(payload.get("tx_id") or 0)
-    amt = _d(payload.get("amount"), "0")
-    method = payload.get("method") or PaymentMethod.CASH
-    if method not in PaymentMethod.values:
-        method = PaymentMethod.CASH
+    try:
+        pay, created = services.add_payment(
+            farm=farm,
+            user=request.user,
+            tx_id=payload.get("tx_id"),
+            amount=payload.get("amount"),
+            method=payload.get("method") or PaymentMethod.CASH,
+            idempotency_key=_get_idempotency_key(request, payload),
+        )
+    except services.ServiceError as err:
+        return _service_error_response(err)
 
-    if amt <= 0:
-        return JsonResponse({"ok": False, "error": "المبلغ يجب أن يكون أكبر من صفر."}, status=400)
-
-    tx = Transaction.objects.select_related("counterparty").filter(id=tx_id, farm=farm).first()
-    if not tx:
-        return JsonResponse({"ok": False, "error": "المعاملة غير موجودة."}, status=404)
-
-    if tx.status != TransactionStatus.POSTED or tx.tx_type != TransactionType.SALE or tx.is_return:
-        return JsonResponse({"ok": False, "error": "لا يمكن السداد إلا لعملية بيع مرحّلة."}, status=400)
-
-    if tx.amount_due <= 0:
-        return JsonResponse({"ok": False, "error": "لا يوجد مبلغ آجل على هذه العملية."}, status=400)
-
-    pay = min(amt, tx.amount_due).quantize(Decimal("0.01"))
-
-    Payment.objects.create(
-        farm=farm,
-        transaction=tx,
-        counterparty=tx.counterparty,
-        date=timezone.localdate(),
-        amount=pay,
-        method=method,
-        created_by=request.user,
+    tx = pay.transaction
+    tx.refresh_from_db()
+    return JsonResponse(
+        {
+            "ok": True,
+            "payment_id": pay.id,
+            "idempotent": not created,
+            "paid": str(tx.amount_paid),
+            "due": str(tx.amount_due),
+        }
     )
-
-    return JsonResponse({"ok": True, "paid": str(tx.amount_paid), "due": str(tx.amount_due)})
 
 
 # =========================

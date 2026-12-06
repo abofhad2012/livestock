@@ -243,6 +243,9 @@ class Payment(models.Model):
     amount = models.DecimalField(max_digits=12, decimal_places=2, verbose_name="المبلغ")
     method = models.CharField(max_length=20, choices=PaymentMethod.choices, default=PaymentMethod.CASH, verbose_name="طريقة السداد")
     notes = models.CharField(max_length=200, blank=True, verbose_name="ملاحظات")
+    idempotency_key = models.CharField(
+        max_length=64, null=True, blank=True, verbose_name="مفتاح منع التكرار"
+    )
 
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, verbose_name="أُنشئ بواسطة")
     created_at = models.DateTimeField(auto_now_add=True, verbose_name="تاريخ الإنشاء")
@@ -250,6 +253,13 @@ class Payment(models.Model):
     class Meta:
         verbose_name = "سداد"
         verbose_name_plural = "السداد"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["farm", "idempotency_key"],
+                condition=Q(idempotency_key__isnull=False),
+                name="uniq_payment_idem_per_farm",
+            ),
+        ]
         indexes = [
             models.Index(fields=["farm", "date"]),
             models.Index(fields=["transaction"]),

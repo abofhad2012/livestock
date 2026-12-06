@@ -467,3 +467,131 @@ class TokenApiTests(_Base):
         r = self.client.post("/api/sale/", data=json.dumps(body), content_type="application/json", **self.auth)
         self.assertEqual(r.status_code, 400)
         self.assertEqual(r.json()["error"], "invalid_due_date")
+
+
+# =========================
+# سلامة السداد
+# =========================
+class PaymentServiceTests(_Base):
+    CREDIT = dict(payment_mode=PaymentMode.CREDIT, paid_amount="0",
+                  customer_name="محمد", customer_phone="0551234567")
+
+    def credit_sale(self, qty=2, price="1000"):
+        self.buy(10)
+        tx, _ = self.sell(qty, price=price, **self.CREDIT)
+        return tx
+
+    def pay(self, tx, amount, **kw):
+        return services.add_payment(farm=self.farm, user=self.user, tx_id=tx.id, amount=amount, **kw)
+
+    def test_partial_payment_updates_due(self):
+        tx = self.credit_sale()
+        pay, created = self.pay(tx, "500")
+        self.assertTrue(created)
+        tx.refresh_from_db()
+        self.assertEqual(tx.amount_paid, Decimal("500.00"))
+        self.assertEqual(tx.amount_due, Decimal("1500.00"))
+
+    def test_overpayment_rejected_not_capped(self):
+        tx = self.credit_sale()
+        with self.assertRaises(services.ServiceError) as ctx:
+            self.pay(tx, "2500")
+        self.assertEqual(ctx.exception.code, "payment_exceeds_due")
+        tx.refresh_from_db()
+        self.assertEqual(tx.amount_paid, Decimal("0.00"))
+
+    def test_invalid_amounts_rejected(self):
+        tx = self.credit_sale()
+        for bad in ("0", "-5", "abc", "10.555", "1E+40", None):
+            with self.subTest(bad=bad), self.assertRaises(services.ServiceError) as ctx:
+                self.pay(tx, bad)
+            self.assertEqual(ctx.exception.code, "invalid_amount")
+
+    def test_same_key_returns_same_payment_once(self):
+        tx = self.credit_sale()
+        p1, c1 = self.pay(tx, "500", idempotency_key="p-1")
+        p2, c2 = self.pay(tx, "500", idempotency_key="p-1")
+        self.assertTrue(c1)
+        self.assertFalse(c2)
+        self.assertEqual(p1.pk, p2.pk)
+        tx.refresh_from_db()
+        self.assertEqual(tx.amount_paid, Decimal("500.00"))
+
+    def test_same_key_different_amount_is_conflict(self):
+        tx = self.credit_sale()
+        self.pay(tx, "500", idempotency_key="p-2")
+        with self.assertRaises(services.ServiceError) as ctx:
+            self.pay(tx, "700", idempotency_key="p-2")
+        self.assertEqual(ctx.exception.code, "idempotency_conflict")
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_cannot_pay_purchase_or_other_farm(self):
+        po, _ = self.buy(5)
+        with self.assertRaises(services.ServiceError) as ctx:
+            self.pay(po, "100")
+        self.assertEqual(ctx.exception.code, "not_payable")
+        tx = self.credit_sale()
+        with self.assertRaises(services.ServiceError) as ctx:
+            services.add_payment(farm=self.other_farm, user=self.user, tx_id=tx.id, amount="100")
+        self.assertEqual(ctx.exception.status, 404)
+
+    def test_cancel_sale_with_collections_is_blocked(self):
+        tx = self.credit_sale()
+        self.pay(tx, "500")
+        with self.assertRaises(services.ServiceError) as ctx:
+            services.cancel_transaction(farm=self.farm, tx_id=tx.id)
+        self.assertEqual(ctx.exception.code, "has_collections")
+        tx.refresh_from_db()
+        self.assertEqual(tx.status, TransactionStatus.POSTED)
+
+    def test_cancel_cash_sale_with_only_auto_payment_still_allowed(self):
+        self.buy(10)
+        tx, _ = self.sell(2)
+        services.cancel_transaction(farm=self.farm, tx_id=tx.id)
+        tx.refresh_from_db()
+        self.assertEqual(tx.status, TransactionStatus.CANCELED)
+
+
+class PaymentEndpointTests(_Base):
+    def setUp(self):
+        self.user.user_permissions.add(
+            Permission.objects.get(content_type__app_label="transactions", codename="add_payment")
+        )
+        self.client.force_login(self.user)
+
+    def post(self, data, **extra):
+        body = data if isinstance(data, str) else json.dumps(data)
+        return self.client.post("/transactions/api/payment/add/", data=body, content_type="application/json", **extra)
+
+    def test_payment_endpoint_flow(self):
+        self.buy(10)
+        tx, _ = self.sell(2, payment_mode=PaymentMode.CREDIT, paid_amount="0",
+                          customer_name="محمد", customer_phone="0551234567")
+        r = self.post({"tx_id": tx.id, "amount": "500"}, HTTP_X_IDEMPOTENCY_KEY="w-1")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(r.json()["due"], "1500.00")
+        r = self.post({"tx_id": tx.id, "amount": "500"}, HTTP_X_IDEMPOTENCY_KEY="w-1")
+        self.assertTrue(r.json()["idempotent"])
+        self.assertEqual(r.json()["due"], "1500.00")
+        r = self.post({"tx_id": tx.id, "amount": "5000"})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json()["code"], "payment_exceeds_due")
+
+    def test_payment_endpoint_bad_json_is_400(self):
+        for body in ("{bad", "[]", '{"tx_id": "abc", "amount": "5"}'):
+            with self.subTest(body=body):
+                r = self.post(body)
+                self.assertIn(r.status_code, (400, 404))
+
+
+class ArAgingEndpointTests(_Base):
+    def test_aging_returns_display_fields(self):
+        self.client.force_login(self.user)
+        self.buy(10)
+        self.sell(2, payment_mode=PaymentMode.CREDIT, paid_amount="0",
+                  customer_name="محمد", customer_phone="0551234567")
+        r = self.client.get("/transactions/api/ar/aging/")
+        self.assertEqual(r.status_code, 200, r.content)
+        data = r.json()
+        self.assertEqual(data["totals"]["total"], "2000.00")
+        self.assertIn("total_display", data["totals"])
