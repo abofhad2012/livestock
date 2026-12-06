@@ -1,8 +1,4 @@
-from decimal import Decimal, InvalidOperation
-
-from django.db import transaction as db_transaction
-from django.db.models import Sum
-from django.utils import timezone
+from decimal import Decimal
 
 from rest_framework import status
 from rest_framework.authentication import TokenAuthentication
@@ -11,22 +7,13 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from accounts.models import FarmMembership, Profile
+from transactions import services
 from transactions.models import (
-    LineType,
     LivestockClass,
     LivestockKind,
-    Payment,
     PaymentMethod,
     PaymentMode,
-    Transaction,
-    TransactionLine,
-    TransactionStatus,
-    TransactionType,
 )
-
-
-DEFAULT_PURCHASE_REFERENCE_PREFIX = "PO"
-DEFAULT_SALE_REFERENCE_PREFIX = "SO"
 
 
 def _get_farm_for_user(user):
@@ -57,79 +44,8 @@ def _decimal_payload(value):
     return str(Decimal(value or 0).quantize(Decimal("0.01")))
 
 
-def _parse_decimal(value, field_name):
-    try:
-        parsed = Decimal(str(value))
-    except (InvalidOperation, TypeError, ValueError):
-        raise ValueError(f"{field_name} must be a valid number") from None
-
-    if parsed <= 0:
-        raise ValueError(f"{field_name} must be greater than zero")
-
-    return parsed
-
-
-def _is_tlyan(kind):
-    return kind in {
-        LivestockKind.HARRI,
-        LivestockKind.SAWAKNI,
-        LivestockKind.NAIMI,
-    }
-
-
-def _normalize_livestock_class(kind, livestock_class):
-    if _is_tlyan(kind):
-        return livestock_class
-    return LivestockClass.NONE
-
-
-def _make_reference(prefix, tx_date, tx_id):
-    return f"{prefix}-{tx_date:%Y%m%d}-{tx_id:06d}"
-
-
-def _stock_map_for_farm(farm):
-    rows = (
-        TransactionLine.objects
-        .filter(
-            transaction__farm=farm,
-            transaction__status=TransactionStatus.POSTED,
-        )
-        .values(
-            "livestock_kind",
-            "livestock_class",
-            "transaction__tx_type",
-            "transaction__is_return",
-        )
-        .annotate(qty=Sum("quantity"))
-    )
-
-    stock_map = {}
-
-    for row in rows:
-        qty = row["qty"] or Decimal("0")
-        tx_type = row["transaction__tx_type"]
-
-        if tx_type == TransactionType.PURCHASE:
-            sign = Decimal("1")
-        elif tx_type == TransactionType.SALE:
-            sign = Decimal("-1")
-        else:
-            continue
-
-        if row["transaction__is_return"]:
-            sign *= Decimal("-1")
-
-        kind = row["livestock_kind"]
-        livestock_class = row["livestock_class"] or LivestockClass.NONE
-        key = (kind, livestock_class)
-
-        stock_map[key] = stock_map.get(key, Decimal("0")) + (sign * qty)
-
-    return stock_map
-
-
 def _stock_payload_for_farm(farm):
-    stock_map = _stock_map_for_farm(farm)
+    stock_map = services.stock_map(farm)
     kind_labels = dict(LivestockKind.choices)
     class_labels = dict(LivestockClass.choices)
 
@@ -187,10 +103,6 @@ def _stock_payload_for_farm(farm):
     }
 
 
-def _available_quantity(farm, kind, livestock_class):
-    return _stock_map_for_farm(farm).get((kind, livestock_class), Decimal("0"))
-
-
 def _transaction_payload(tx):
     return {
         "id": tx.id,
@@ -232,53 +144,46 @@ def _transaction_response(tx, *, idempotent):
     }
 
 
-def _validate_kind_and_class(kind, livestock_class):
-    if kind not in LivestockKind.values:
-        return None, None, "kind is required"
-
-    if _is_tlyan(kind) and livestock_class not in {
-        LivestockClass.JADH,
-        LivestockClass.THANI,
-    }:
-        return None, None, "livestock_class is required for this kind"
-
-    return kind, _normalize_livestock_class(kind, livestock_class), None
+def _error(err: services.ServiceError):
+    # error: رمز ثابت يعتمد عليه تطبيق الجوال، message: نص عربي للمستخدم
+    body = {"ok": False, "error": err.code, "message": err.message, **err.extra}
+    return Response(body, status=err.status)
 
 
-def _existing_idempotent_transaction(farm, idempotency_key, expected_type):
-    if not idempotency_key:
-        return None, None
+def _payload(request):
+    """جسم الطلب يجب أن يكون كائنًا (JSON object أو form)، وإلا 400."""
+    data = request.data
+    if hasattr(data, "get"):
+        return data, None
+    return None, Response(
+        {"ok": False, "error": "invalid_json", "message": "بيانات الطلب غير صالحة."},
+        status=status.HTTP_400_BAD_REQUEST,
+    )
 
-    existing = Transaction.objects.filter(
-        farm=farm,
-        idempotency_key=idempotency_key,
-    ).first()
 
-    if not existing:
-        return None, None
+def _guard(request, perm):
+    if not request.user.has_perm(perm):
+        return None, Response(
+            {"ok": False, "error": "permission denied", "message": "ليس لديك صلاحية لهذه العملية."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
 
-    if existing.tx_type != expected_type:
-        return existing, "idempotency key already used for another transaction type"
-
-    return existing, None
+    farm = _get_farm_for_user(request.user)
+    if not farm:
+        return None, Response(
+            {"ok": False, "error": "farm is required", "message": "لا توجد منشأة مرتبطة بحسابك."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    return farm, None
 
 
 @api_view(["GET"])
 @authentication_classes([TokenAuthentication])
 @permission_classes([IsAuthenticated])
 def stock(request):
-    if not request.user.has_perm("transactions.view_transaction"):
-        return Response(
-            {"ok": False, "error": "permission denied"},
-            status=status.HTTP_403_FORBIDDEN,
-        )
-
-    farm = _get_farm_for_user(request.user)
-    if not farm:
-        return Response(
-            {"ok": False, "error": "farm is required"},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+    farm, denied = _guard(request, "transactions.view_transaction")
+    if denied:
+        return denied
 
     payload = _stock_payload_for_farm(farm)
 
@@ -300,107 +205,29 @@ def stock(request):
 @authentication_classes([TokenAuthentication])
 @permission_classes([IsAuthenticated])
 def purchase(request):
-    if not request.user.has_perm("transactions.add_transaction"):
-        return Response(
-            {"ok": False, "error": "permission denied"},
-            status=status.HTTP_403_FORBIDDEN,
-        )
+    farm, denied = _guard(request, "transactions.add_transaction")
+    if denied:
+        return denied
 
-    farm = _get_farm_for_user(request.user)
-    if not farm:
-        return Response(
-            {"ok": False, "error": "farm is required"},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    data = request.data
-
-    kind = str(data.get("kind") or "").strip()
-    livestock_class = str(
-        data.get("livestock_class") or data.get("cls") or LivestockClass.NONE
-    ).strip()
-    idempotency_key = str(data.get("idempotency_key") or "").strip() or None
-
-    kind, livestock_class, error = _validate_kind_and_class(kind, livestock_class)
-    if error:
-        return Response(
-            {"ok": False, "error": error},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
+    data, bad = _payload(request)
+    if bad:
+        return bad
     try:
-        quantity = _parse_decimal(data.get("quantity"), "quantity")
-        unit_price = _parse_decimal(data.get("unit_price"), "unit_price")
-    except ValueError as exc:
-        return Response(
-            {"ok": False, "error": str(exc)},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    existing, idem_error = _existing_idempotent_transaction(
-        farm,
-        idempotency_key,
-        TransactionType.PURCHASE,
-    )
-    if idem_error:
-        return Response(
-            {"ok": False, "error": idem_error},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-    if existing:
-        return Response(
-            _transaction_response(existing, idempotent=True),
-            status=status.HTTP_200_OK,
-        )
-
-    today = timezone.localdate()
-    total = (quantity * unit_price).quantize(Decimal("0.01"))
-
-    with db_transaction.atomic():
-        tx = Transaction.objects.create(
+        tx, created = services.create_purchase(
             farm=farm,
-            created_by=request.user,
-            tx_type=TransactionType.PURCHASE,
-            status=TransactionStatus.POSTED,
-            date=today,
-            reference="",
-            idempotency_key=idempotency_key,
-            is_return=False,
-            payment_mode=PaymentMode.PAID,
-            amount_paid=Decimal("0.00"),
-            amount_due=total,
-            total_amount=Decimal("0.00"),
+            user=request.user,
+            kind=data.get("kind"),
+            cls=data.get("livestock_class") or data.get("cls") or LivestockClass.NONE,
+            quantity=data.get("quantity"),
+            unit_price=data.get("unit_price"),
+            idempotency_key=data.get("idempotency_key"),
         )
-
-        TransactionLine.objects.create(
-            transaction=tx,
-            line_type=LineType.ANIMAL,
-            livestock_kind=kind,
-            livestock_class=livestock_class,
-            quantity=quantity,
-            unit_price=unit_price,
-        )
-
-        Payment.objects.create(
-            transaction=tx,
-            date=today,
-            amount=total,
-            method=PaymentMethod.CASH,
-            created_by=request.user,
-        )
-
-        tx.reference = _make_reference(
-            DEFAULT_PURCHASE_REFERENCE_PREFIX,
-            today,
-            tx.id,
-        )
-        tx.save(update_fields=["reference"])
-
-        tx.refresh_from_db()
+    except services.ServiceError as err:
+        return _error(err)
 
     return Response(
-        _transaction_response(tx, idempotent=False),
-        status=status.HTTP_201_CREATED,
+        _transaction_response(tx, idempotent=not created),
+        status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
     )
 
 
@@ -408,116 +235,33 @@ def purchase(request):
 @authentication_classes([TokenAuthentication])
 @permission_classes([IsAuthenticated])
 def sale(request):
-    if not request.user.has_perm("transactions.add_transaction"):
-        return Response(
-            {"ok": False, "error": "permission denied"},
-            status=status.HTTP_403_FORBIDDEN,
-        )
+    farm, denied = _guard(request, "transactions.add_transaction")
+    if denied:
+        return denied
 
-    farm = _get_farm_for_user(request.user)
-    if not farm:
-        return Response(
-            {"ok": False, "error": "farm is required"},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    data = request.data
-
-    kind = str(data.get("kind") or "").strip()
-    livestock_class = str(
-        data.get("livestock_class") or data.get("cls") or LivestockClass.NONE
-    ).strip()
-    idempotency_key = str(data.get("idempotency_key") or "").strip() or None
-
-    kind, livestock_class, error = _validate_kind_and_class(kind, livestock_class)
-    if error:
-        return Response(
-            {"ok": False, "error": error},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
+    data, bad = _payload(request)
+    if bad:
+        return bad
     try:
-        quantity = _parse_decimal(data.get("quantity"), "quantity")
-        unit_price = _parse_decimal(data.get("unit_price"), "unit_price")
-    except ValueError as exc:
-        return Response(
-            {"ok": False, "error": str(exc)},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    existing, idem_error = _existing_idempotent_transaction(
-        farm,
-        idempotency_key,
-        TransactionType.SALE,
-    )
-    if idem_error:
-        return Response(
-            {"ok": False, "error": idem_error},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-    if existing:
-        return Response(
-            _transaction_response(existing, idempotent=True),
-            status=status.HTTP_200_OK,
-        )
-
-    available = _available_quantity(farm, kind, livestock_class)
-    if quantity > available:
-        return Response(
-            {
-                "ok": False,
-                "error": "insufficient stock",
-                "available": _decimal_payload(available),
-            },
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    today = timezone.localdate()
-    total = (quantity * unit_price).quantize(Decimal("0.01"))
-
-    with db_transaction.atomic():
-        tx = Transaction.objects.create(
+        tx, created = services.create_sale(
             farm=farm,
-            created_by=request.user,
-            tx_type=TransactionType.SALE,
-            status=TransactionStatus.POSTED,
-            date=today,
-            reference="",
-            idempotency_key=idempotency_key,
-            is_return=False,
-            payment_mode=PaymentMode.PAID,
-            amount_paid=Decimal("0.00"),
-            amount_due=total,
-            total_amount=Decimal("0.00"),
+            user=request.user,
+            kind=data.get("kind"),
+            cls=data.get("livestock_class") or data.get("cls") or LivestockClass.NONE,
+            quantity=data.get("quantity"),
+            unit_price=data.get("unit_price"),
+            payment_mode=data.get("payment_mode") or PaymentMode.PAID,
+            paid_amount=data.get("paid_amount"),
+            method=data.get("method") or PaymentMethod.CASH,
+            customer_name=data.get("customer_name"),
+            customer_phone=data.get("customer_phone"),
+            due_date=data.get("due_date"),
+            idempotency_key=data.get("idempotency_key"),
         )
-
-        TransactionLine.objects.create(
-            transaction=tx,
-            line_type=LineType.ANIMAL,
-            livestock_kind=kind,
-            livestock_class=livestock_class,
-            quantity=quantity,
-            unit_price=unit_price,
-        )
-
-        Payment.objects.create(
-            transaction=tx,
-            date=today,
-            amount=total,
-            method=PaymentMethod.CASH,
-            created_by=request.user,
-        )
-
-        tx.reference = _make_reference(
-            DEFAULT_SALE_REFERENCE_PREFIX,
-            today,
-            tx.id,
-        )
-        tx.save(update_fields=["reference"])
-
-        tx.refresh_from_db()
+    except services.ServiceError as err:
+        return _error(err)
 
     return Response(
-        _transaction_response(tx, idempotent=False),
-        status=status.HTTP_201_CREATED,
+        _transaction_response(tx, idempotent=not created),
+        status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
     )

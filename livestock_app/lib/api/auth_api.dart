@@ -257,7 +257,11 @@ class AuthApi {
     Map<String, dynamic> decoded, {
     required String fallback,
   }) {
-    final rawError = decoded['error'] ?? decoded['detail'] ?? decoded['errors'];
+    // message: النص العربي من الخادم، error: رمز ثابت للبرمجة
+    final rawError = decoded['message'] ??
+        decoded['error'] ??
+        decoded['detail'] ??
+        decoded['errors'];
 
     if (rawError is List) {
       return rawError.join('\n');

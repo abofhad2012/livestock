@@ -1,6 +1,7 @@
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.utils.html import format_html
 
+from . import services
 from .models import Counterparty, Payment, Transaction, TransactionLine, TransactionStatus
 
 
@@ -15,7 +16,16 @@ class TransactionAdmin(admin.ModelAdmin):
 
     @admin.action(description="إلغاء المعاملات المحددة (بدل التعديل)")
     def cancel_selected(self, request, queryset):
-        queryset.filter(status=TransactionStatus.POSTED).update(status=TransactionStatus.CANCELED)
+        # كل إلغاء يمر عبر الخدمة: قفل المنشأة + منع الرصيد السالب
+        done = 0
+        for tx in queryset.filter(status=TransactionStatus.POSTED).select_related("farm"):
+            try:
+                services.cancel_transaction(farm=tx.farm, tx_id=tx.id)
+                done += 1
+            except services.ServiceError as err:
+                self.message_user(request, f"{tx.reference}: {err.message}", level=messages.ERROR)
+        if done:
+            self.message_user(request, f"تم إلغاء {done} معاملة.", level=messages.SUCCESS)
 
     def get_readonly_fields(self, request, obj=None):
         if obj and obj.status == TransactionStatus.POSTED:
