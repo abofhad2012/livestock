@@ -578,10 +578,29 @@ class PaymentEndpointTests(_Base):
         self.assertEqual(r.json()["code"], "payment_exceeds_due")
 
     def test_payment_endpoint_bad_json_is_400(self):
-        for body in ("{bad", "[]", '{"tx_id": "abc", "amount": "5"}'):
+        for body in ("{bad", "[]", "null", "5"):
             with self.subTest(body=body):
                 r = self.post(body)
-                self.assertIn(r.status_code, (400, 404))
+                self.assertEqual(r.status_code, 400)
+                self.assertEqual(r.json()["code"], "invalid_json")
+
+    def test_payment_endpoint_unknown_tx_is_404(self):
+        for tx_id in ("abc", 999999):
+            with self.subTest(tx_id=tx_id):
+                r = self.post({"tx_id": tx_id, "amount": "5"})
+                self.assertEqual(r.status_code, 404)
+
+    def test_non_string_idempotency_key_is_400(self):
+        self.buy(10)
+        tx, _ = self.sell(2, payment_mode=PaymentMode.CREDIT, paid_amount="0",
+                          customer_name="محمد", customer_phone="0551234567")
+        for key in (123, ["a"], {"k": 1}):
+            with self.subTest(key=key):
+                r = self.post({"tx_id": tx.id, "amount": "100", "idempotency_key": key})
+                self.assertEqual(r.status_code, 400)
+                self.assertEqual(r.json()["code"], "invalid_idempotency_key")
+        tx.refresh_from_db()
+        self.assertEqual(tx.amount_paid, Decimal("0.00"))
 
 
 class ArAgingEndpointTests(_Base):
@@ -595,3 +614,101 @@ class ArAgingEndpointTests(_Base):
         data = r.json()
         self.assertEqual(data["totals"]["total"], "2000.00")
         self.assertIn("total_display", data["totals"])
+
+
+class PaymentReviewFixTests(_Base):
+    """ملاحظات مراجعة PR #2."""
+
+    CREDIT = dict(payment_mode=PaymentMode.CREDIT, paid_amount="0",
+                  customer_name="محمد", customer_phone="0551234567")
+
+    def two_credit_sales(self):
+        self.buy(10)
+        a, _ = self.sell(2, **self.CREDIT)
+        b, _ = self.sell(2, **self.CREDIT)
+        return a, b
+
+    def test_same_key_on_another_sale_is_conflict(self):
+        a, b = self.two_credit_sales()
+        services.add_payment(farm=self.farm, user=self.user, tx_id=a.id, amount="100", idempotency_key="k")
+        with self.assertRaises(services.ServiceError) as ctx:
+            services.add_payment(farm=self.farm, user=self.user, tx_id=b.id, amount="100", idempotency_key="k")
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_unique_race_becomes_conflict_not_500(self):
+        from unittest import mock
+
+        from django.db import IntegrityError
+
+        a, b = self.two_credit_sales()
+        services.add_payment(farm=self.farm, user=self.user, tx_id=a.id, amount="100", idempotency_key="race")
+        with mock.patch.object(services, "_add_payment_locked", side_effect=IntegrityError("unique")):
+            with self.assertRaises(services.ServiceError) as ctx:
+                services.add_payment(farm=self.farm, user=self.user, tx_id=b.id, amount="100", idempotency_key="race")
+            self.assertEqual(ctx.exception.code, "idempotency_conflict")
+            pay, created = services.add_payment(
+                farm=self.farm, user=self.user, tx_id=a.id, amount="100", idempotency_key="race"
+            )
+            self.assertFalse(created)
+
+    def test_manual_payment_with_auto_note_still_blocks_cancel(self):
+        from transactions.models import Payment
+
+        a, _ = self.two_credit_sales()
+        Payment.objects.create(
+            farm=self.farm, transaction=a, date=a.date, amount=Decimal("100"),
+            notes=services.AUTO_SALE_PAYMENT_NOTE,
+        )
+        with self.assertRaises(services.ServiceError) as ctx:
+            services.cancel_transaction(farm=self.farm, tx_id=a.id)
+        self.assertEqual(ctx.exception.code, "has_collections")
+
+    def test_auto_payments_are_flagged(self):
+        po, _ = self.buy(10)
+        so, _ = self.sell(2)
+        self.assertTrue(po.payments.get().is_auto)
+        self.assertTrue(so.payments.get().is_auto)
+        p, _ = services.add_payment(
+            farm=self.farm, user=self.user,
+            tx_id=self.sell(2, **self.CREDIT)[0].id, amount="100",
+        )
+        self.assertFalse(p.is_auto)
+
+    def test_blank_keys_from_admin_do_not_collide(self):
+        from transactions.models import Payment
+
+        a, b = self.two_credit_sales()
+        p1 = Payment.objects.create(farm=self.farm, transaction=a, date=a.date, amount=Decimal("10"), idempotency_key="")
+        p2 = Payment.objects.create(farm=self.farm, transaction=b, date=b.date, amount=Decimal("10"), idempotency_key="  ")
+        p1.refresh_from_db()
+        p2.refresh_from_db()
+        self.assertIsNone(p1.idempotency_key)
+        self.assertIsNone(p2.idempotency_key)
+
+
+class AutoPaymentBackfillTests(_Base):
+    def test_backfill_marks_only_first_auto_noted_payment(self):
+        import importlib
+
+        from django.apps import apps as django_apps
+
+        from transactions.models import Payment
+
+        mig = importlib.import_module("transactions.migrations.0008_payment_idempotency_key")
+        so, _ = self.sell_setup()
+        Payment.objects.filter(transaction=so).update(is_auto=False)  # كأنها بيانات قديمة
+        later = Payment.objects.create(
+            farm=self.farm, transaction=so, date=so.date, amount=Decimal("1"),
+            notes=services.AUTO_SALE_PAYMENT_NOTE,
+        )
+        mig.mark_existing_auto_payments(django_apps, None)
+        first = so.payments.order_by("id").first()
+        first.refresh_from_db()
+        later.refresh_from_db()
+        self.assertTrue(first.is_auto)
+        self.assertFalse(later.is_auto)
+
+    def sell_setup(self):
+        self.buy(10)
+        return self.sell(2, payment_mode=PaymentMode.CREDIT, paid_amount="500",
+                         customer_name="محمد", customer_phone="0551234567")

@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
-from django.db import OperationalError
+from django.db import IntegrityError, OperationalError
 from django.db import transaction as db_transaction
 from django.db.models import Sum
 from django.utils import timezone
@@ -321,7 +321,7 @@ def _same_request(
 
     # نقارن بحالة العملية لحظة إنشائها، لا بعد سدادات لاحقة:
     # المدفوع الأولي = الدفعة التلقائية التي أُنشئت مع البيع فقط.
-    auto_payments = list(tx.payments.filter(notes=AUTO_SALE_PAYMENT_NOTE).order_by("id"))
+    auto_payments = list(tx.payments.filter(is_auto=True).order_by("id"))
     initial_paid = sum((p.amount for p in auto_payments), Decimal("0.00"))
     initial_mode = PaymentMode.CREDIT if tx.total_amount - initial_paid > 0 else PaymentMode.PAID
 
@@ -511,6 +511,7 @@ def create_purchase(*, farm, user, kind, cls, quantity, unit_price, idempotency_
             amount=total,
             method=PaymentMethod.CASH,
             notes="دفعة شراء (تلقائي)",
+            is_auto=True,
             created_by=user,
         )
 
@@ -652,6 +653,7 @@ def create_sale(
                 amount=amount_paid,
                 method=method,
                 notes=AUTO_SALE_PAYMENT_NOTE,
+                is_auto=True,
                 created_by=user,
             )
 
@@ -686,7 +688,26 @@ def add_payment(*, farm, user, tx_id, amount, method=PaymentMethod.CASH, idempot
     if key and len(key) > 64:
         raise ServiceError("invalid_idempotency_key", "مفتاح منع التكرار أطول من المسموح.")
 
+    try:
+        return _add_payment_locked(farm=farm, user=user, tx_id=tx_id, amt=amt, method=method, key=key)
+    except IntegrityError:
+        # سباق نادر على نفس المفتاح رغم القفل (مثلًا نسخة خادم قديمة): نعامله كتعارض لا كخطأ خادم
+        if key:
+            existing = Payment.objects.filter(farm=farm, idempotency_key=key).first()
+            if existing and _same_payment(existing, tx_id=tx_id, amount=amt, method=method):
+                return existing, False
+            raise ServiceError(
+                "idempotency_conflict",
+                "تم استخدام مفتاح منع التكرار لسداد آخر ببيانات مختلفة.",
+                status=409,
+            ) from None
+        raise
+
+
+def _add_payment_locked(*, farm, user, tx_id, amt, method, key):
     with db_transaction.atomic():
+        # قفل المنشأة يسلسل فحص المفتاح على مستوى المنشأة كلها (المفتاح فريد لكل منشأة)
+        _lock_farm(farm)
         tx = _get_locked_tx(farm, tx_id)
 
         if key:
@@ -726,7 +747,7 @@ def add_payment(*, farm, user, tx_id, amount, method=PaymentMethod.CASH, idempot
 
 def _has_collections(tx: Transaction) -> bool:
     """سدادات لاحقة (تحصيل) غير الدفعة التلقائية المسجلة مع البيع."""
-    return tx.payments.exclude(notes=AUTO_SALE_PAYMENT_NOTE).exists()
+    return tx.payments.filter(is_auto=False).exists()
 
 
 # =========================

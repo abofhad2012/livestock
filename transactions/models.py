@@ -246,6 +246,8 @@ class Payment(models.Model):
     idempotency_key = models.CharField(
         max_length=64, null=True, blank=True, verbose_name="مفتاح منع التكرار"
     )
+    # الدفعة التي أنشأها النظام مع عملية البيع/الشراء نفسها (ليست تحصيلًا لاحقًا)
+    is_auto = models.BooleanField(default=False, editable=False, verbose_name="دفعة تلقائية")
 
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, verbose_name="أُنشئ بواسطة")
     created_at = models.DateTimeField(auto_now_add=True, verbose_name="تاريخ الإنشاء")
@@ -270,6 +272,9 @@ class Payment(models.Model):
         return f"{self.amount} @ {self.date} (Tx {self.transaction_id})"
 
     def save(self, *args, **kwargs):
+        # نموذج لوحة الإدارة يرسل "" للمفتاح الفارغ؛ نخزنه NULL حتى لا يتعارض مع القيد الفريد
+        if not (self.idempotency_key or "").strip():
+            self.idempotency_key = None
         if self.transaction_id:
             self.farm = self.transaction.farm
             if self.counterparty_id is None:

@@ -98,7 +98,10 @@ def _make_reference(prefix: str, dt, tx_id: int) -> str:
 
 
 def _get_idempotency_key(request, payload: dict) -> str | None:
-    return (payload.get("idempotency_key") or request.headers.get("X-Idempotency-Key") or "").strip() or None
+    value = payload.get("idempotency_key") or request.headers.get("X-Idempotency-Key") or ""
+    if not isinstance(value, str):
+        raise services.ServiceError("invalid_idempotency_key", "مفتاح منع التكرار يجب أن يكون نصًا.")
+    return value.strip() or None
 
 
 def _normalize_sa_phone(phone: str) -> str:
