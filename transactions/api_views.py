@@ -150,6 +150,17 @@ def _error(err: services.ServiceError):
     return Response(body, status=err.status)
 
 
+def _payload(request):
+    """جسم الطلب يجب أن يكون كائنًا (JSON object أو form)، وإلا 400."""
+    data = request.data
+    if hasattr(data, "get"):
+        return data, None
+    return None, Response(
+        {"ok": False, "error": "invalid_json", "message": "بيانات الطلب غير صالحة."},
+        status=status.HTTP_400_BAD_REQUEST,
+    )
+
+
 def _guard(request, perm):
     if not request.user.has_perm(perm):
         return None, Response(
@@ -198,7 +209,9 @@ def purchase(request):
     if denied:
         return denied
 
-    data = request.data
+    data, bad = _payload(request)
+    if bad:
+        return bad
     try:
         tx, created = services.create_purchase(
             farm=farm,
@@ -226,7 +239,9 @@ def sale(request):
     if denied:
         return denied
 
-    data = request.data
+    data, bad = _payload(request)
+    if bad:
+        return bad
     try:
         tx, created = services.create_sale(
             farm=farm,
@@ -240,6 +255,7 @@ def sale(request):
             method=data.get("method") or PaymentMethod.CASH,
             customer_name=data.get("customer_name"),
             customer_phone=data.get("customer_phone"),
+            due_date=data.get("due_date"),
             idempotency_key=data.get("idempotency_key"),
         )
     except services.ServiceError as err:

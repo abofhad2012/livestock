@@ -20,6 +20,7 @@ from transactions.models import (
     LivestockKind,
     PaymentMode,
     Transaction,
+    TransactionStatus,
     TransactionType,
 )
 
@@ -242,3 +243,227 @@ class WebEndpointTests(_Base):
         r = self.client.post("/transactions/api/purchase/", data="{bad", content_type="application/json")
         self.assertEqual(r.status_code, 400)
         self.assertFalse(r.json()["ok"])
+
+
+# =========================
+# ملاحظات مراجعة PR #1
+# =========================
+class ReversalStockTests(_Base):
+    """الإلغاء والمرتجع يمران عبر الخدمة: قفل المنشأة ومنع الرصيد السالب."""
+
+    def test_cancel_purchase_after_sale_would_go_negative_is_rejected(self):
+        po, _ = self.buy(10)
+        self.sell(8)
+        with self.assertRaises(services.ServiceError) as ctx:
+            services.cancel_transaction(farm=self.farm, tx_id=po.id)
+        self.assertEqual(ctx.exception.code, "insufficient stock")
+        po.refresh_from_db()
+        self.assertEqual(po.status, TransactionStatus.POSTED)
+        self.assertEqual(self.stock(), 2)
+
+    def test_return_purchase_after_sale_would_go_negative_is_rejected(self):
+        po, _ = self.buy(10)
+        self.sell(8)
+        with self.assertRaises(services.ServiceError) as ctx:
+            services.create_return(farm=self.farm, user=self.user, tx_id=po.id)
+        self.assertEqual(ctx.exception.code, "insufficient stock")
+        self.assertFalse(Transaction.objects.filter(is_return=True).exists())
+
+    def test_cancel_sale_restores_stock(self):
+        self.buy(10)
+        so, _ = self.sell(4)
+        services.cancel_transaction(farm=self.farm, tx_id=so.id)
+        self.assertEqual(self.stock(), 10)
+
+    def test_return_sale_restores_stock_once_only(self):
+        self.buy(10)
+        so, _ = self.sell(4)
+        services.create_return(farm=self.farm, user=self.user, tx_id=so.id)
+        self.assertEqual(self.stock(), 10)
+        with self.assertRaises(services.ServiceError) as ctx:
+            services.create_return(farm=self.farm, user=self.user, tx_id=so.id)
+        self.assertEqual(ctx.exception.code, "already_returned")
+        self.assertEqual(self.stock(), 10)
+
+    def test_cannot_cancel_original_that_has_posted_return(self):
+        self.buy(10)
+        so, _ = self.sell(4)
+        services.create_return(farm=self.farm, user=self.user, tx_id=so.id)
+        with self.assertRaises(services.ServiceError) as ctx:
+            services.cancel_transaction(farm=self.farm, tx_id=so.id)
+        self.assertEqual(ctx.exception.code, "has_returns")
+        self.assertEqual(self.stock(), 10)
+
+    def test_other_farm_transaction_not_found(self):
+        po, _ = self.buy(10)
+        with self.assertRaises(services.ServiceError) as ctx:
+            services.cancel_transaction(farm=self.other_farm, tx_id=po.id)
+        self.assertEqual(ctx.exception.status, 404)
+
+    def test_lock_error_becomes_busy_503(self):
+        from unittest import mock
+
+        from django.db import OperationalError
+
+        with mock.patch.object(services, "_lock_farm", side_effect=OperationalError("database is locked")):
+            with self.assertRaises(services.ServiceError) as ctx:
+                self.buy(1)
+        self.assertEqual(ctx.exception.code, "busy")
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertFalse(Transaction.objects.exists())
+
+
+class IdempotencyFullMatchTests(_Base):
+    CREDIT = dict(payment_mode=PaymentMode.CREDIT, paid_amount="1000",
+                  customer_name="محمد", customer_phone="0551234567")
+
+    def test_retry_with_different_paid_amount_is_conflict(self):
+        self.buy(10)
+        self.sell(3, idempotency_key="c-1", **self.CREDIT)
+        with self.assertRaises(services.ServiceError) as ctx:
+            self.sell(3, idempotency_key="c-1", **{**self.CREDIT, "paid_amount": "500"})
+        self.assertEqual(ctx.exception.code, "idempotency_conflict")
+
+    def test_retry_with_different_customer_is_conflict(self):
+        self.buy(10)
+        self.sell(3, idempotency_key="c-2", **self.CREDIT)
+        with self.assertRaises(services.ServiceError) as ctx:
+            self.sell(3, idempotency_key="c-2", **{**self.CREDIT, "customer_phone": "0559999999"})
+        self.assertEqual(ctx.exception.code, "idempotency_conflict")
+
+    def test_retry_with_paid_vs_credit_is_conflict(self):
+        self.buy(10)
+        self.sell(3, idempotency_key="c-3", **self.CREDIT)
+        with self.assertRaises(services.ServiceError) as ctx:
+            self.sell(3, idempotency_key="c-3", customer_name="محمد", customer_phone="0551234567")
+        self.assertEqual(ctx.exception.code, "idempotency_conflict")
+
+    def test_identical_credit_retry_still_returns_same_tx_after_later_payment(self):
+        from transactions.models import Payment
+
+        self.buy(10)
+        tx1, _ = self.sell(3, idempotency_key="c-4", **self.CREDIT)
+        Payment.objects.create(farm=self.farm, transaction=tx1, date=tx1.date, amount=Decimal("500"))
+        tx2, created = self.sell(3, idempotency_key="c-4", **self.CREDIT)
+        self.assertFalse(created)
+        self.assertEqual(tx1.pk, tx2.pk)
+        self.assertEqual(self.stock(), 7)
+
+    def test_retry_of_canceled_transaction_is_rejected(self):
+        self.buy(10)
+        tx, _ = self.sell(3, idempotency_key="c-5")
+        services.cancel_transaction(farm=self.farm, tx_id=tx.id)
+        with self.assertRaises(services.ServiceError) as ctx:
+            self.sell(3, idempotency_key="c-5")
+        self.assertEqual(ctx.exception.code, "idempotency_canceled")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(self.stock(), 10)
+
+
+class CustomerMatchingTests(_Base):
+    def test_legacy_international_phone_matches_existing_customer(self):
+        cp = Counterparty.objects.create(
+            farm=self.farm, name="سعد", party_type=CounterpartyType.BUYER, phone="+966 55 123 4567"
+        )
+        self.buy(5)
+        tx, _ = self.sell(1, customer_name="سعد", customer_phone="0551234567")
+        self.assertEqual(tx.counterparty_id, cp.id)
+        cp.refresh_from_db()
+        self.assertEqual(cp.phone, "+966 55 123 4567")  # لا يُعدّل الرقم المخزن
+        self.assertEqual(Counterparty.objects.filter(farm=self.farm).count(), 1)
+
+    def test_unnamed_buyers_with_different_phones_do_not_collide(self):
+        self.buy(5)
+        tx1, _ = self.sell(1, customer_phone="0550000011")
+        tx2, _ = self.sell(1, customer_phone="0550000022")
+        self.assertNotEqual(tx1.counterparty_id, tx2.counterparty_id)
+        self.assertEqual(self.stock(), 3)
+
+
+class InputLimitTests(_Base):
+    def test_oversized_values_are_validation_errors(self):
+        cases = [
+            dict(qty="1E+30"),
+            dict(qty=100_000_000),
+            dict(price="1E+30"),
+            dict(price="99999999999"),
+            dict(qty=99_999_999, price="1000"),  # الإجمالي يتجاوز سعة العمود
+        ]
+        for kw in cases:
+            with self.subTest(**kw), self.assertRaises(services.ServiceError):
+                self.buy(**kw)
+        self.assertFalse(Transaction.objects.exists())
+
+    def test_oversized_paid_amount_rejected(self):
+        self.buy(5)
+        with self.assertRaises(services.ServiceError) as ctx:
+            self.sell(1, payment_mode=PaymentMode.CREDIT, paid_amount="1E+40",
+                      customer_name="محمد", customer_phone="0551234567")
+        self.assertEqual(ctx.exception.code, "invalid_paid_amount")
+
+    def test_custom_due_date_kept_and_invalid_rejected(self):
+        self.buy(5)
+        tx, _ = self.sell(1, payment_mode=PaymentMode.CREDIT, paid_amount="0",
+                          customer_name="محمد", customer_phone="0551234567", due_date="2027-03-01")
+        self.assertEqual(str(tx.due_date), "2027-03-01")
+        with self.assertRaises(services.ServiceError) as ctx:
+            self.sell(1, payment_mode=PaymentMode.CREDIT, paid_amount="0",
+                      customer_name="محمد", customer_phone="0551234567", due_date="01/03/2027")
+        self.assertEqual(ctx.exception.code, "invalid_due_date")
+
+
+class EndpointShapeTests(_Base):
+    def setUp(self):
+        self.client.force_login(self.user)
+
+    def test_web_non_object_json_is_400(self):
+        for body in ("[]", "null", "5", '"x"'):
+            for url in ("/transactions/api/purchase/", "/transactions/api/sale/"):
+                with self.subTest(body=body, url=url):
+                    r = self.client.post(url, data=body, content_type="application/json")
+                    self.assertEqual(r.status_code, 400)
+                    self.assertEqual(r.json()["code"], "invalid_json")
+
+    def test_web_cancel_and_return_use_service(self):
+        self.user.user_permissions.add(
+            Permission.objects.get(content_type__app_label="transactions", codename="change_transaction")
+        )
+        po, _ = self.buy(10)
+        self.sell(8)
+        r = self.client.post(f"/transactions/api/tx/{po.id}/cancel/")
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json()["code"], "insufficient stock")
+        r = self.client.post(f"/transactions/api/tx/{po.id}/return/")
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.stock(), 2)
+
+
+class TokenApiTests(_Base):
+    def setUp(self):
+        from rest_framework.authtoken.models import Token
+
+        token, _ = Token.objects.get_or_create(user=self.user)
+        self.auth = {"HTTP_AUTHORIZATION": f"Token {token.key}"}
+
+    def test_token_non_object_json_is_400(self):
+        for url in ("/api/purchase/", "/api/sale/"):
+            r = self.client.post(url, data="[1, 2]", content_type="application/json", **self.auth)
+            self.assertEqual(r.status_code, 400, url)
+            self.assertEqual(r.json()["error"], "invalid_json")
+
+    def test_token_sale_keeps_custom_due_date(self):
+        self.buy(5)
+        body = {
+            "kind": "HARRI", "livestock_class": "JADH", "quantity": 1, "unit_price": "1000",
+            "payment_mode": "CREDIT", "paid_amount": "0",
+            "customer_name": "محمد", "customer_phone": "0551234567", "due_date": "2027-03-01",
+        }
+        r = self.client.post("/api/sale/", data=json.dumps(body), content_type="application/json", **self.auth)
+        self.assertEqual(r.status_code, 201, r.content)
+        tx = Transaction.objects.get(tx_type=TransactionType.SALE)
+        self.assertEqual(str(tx.due_date), "2027-03-01")
+
+        body["due_date"] = "not-a-date"
+        r = self.client.post("/api/sale/", data=json.dumps(body), content_type="application/json", **self.auth)
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json()["error"], "invalid_due_date")

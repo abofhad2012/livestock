@@ -675,10 +675,17 @@ def api_ar_clients_summary(request):
 # Purchase / Sale (عبر الخدمة الموحدة transactions/services.py)
 # =========================
 def _read_json(request):
+    """يقرأ جسم الطلب ككائن JSON فقط (لا مصفوفة ولا قيمة مفردة)."""
+    bad = JsonResponse(
+        {"ok": False, "error": "بيانات الطلب غير صالحة.", "code": "invalid_json"}, status=400
+    )
     try:
-        return json.loads(request.body.decode("utf-8") or "{}"), None
+        payload = json.loads(request.body.decode("utf-8") or "{}")
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return None, JsonResponse({"ok": False, "error": "بيانات الطلب غير صالحة."}, status=400)
+        return None, bad
+    if not isinstance(payload, dict):
+        return None, bad
+    return payload, None
 
 
 def _service_error_response(err: services.ServiceError) -> JsonResponse:
@@ -741,11 +748,6 @@ def api_sale(request):
     if not farm:
         return JsonResponse({"ok": False, "error": "لا توجد منشأة (Farm)."}, status=400)
 
-    raw_due = str(payload.get("due_date") or "").strip()
-    due_date = _parse_date(raw_due) if raw_due else None
-    if raw_due and not due_date:
-        return JsonResponse({"ok": False, "error": "تاريخ الاستحقاق غير صحيح."}, status=400)
-
     try:
         tx, _created = services.create_sale(
             farm=farm,
@@ -759,7 +761,7 @@ def api_sale(request):
             method=payload.get("method") or payload.get("payment_method") or PaymentMethod.CASH,
             customer_name=payload.get("customer_name"),
             customer_phone=payload.get("customer_phone"),
-            due_date=due_date,
+            due_date=payload.get("due_date"),
             idempotency_key=_get_idempotency_key(request, payload),
         )
     except services.ServiceError as err:
@@ -823,72 +825,24 @@ def api_payment_add(request):
 @permission_required("transactions.change_transaction", raise_exception=True)
 def api_tx_cancel(request, tx_id: int):
     farm = _get_farm_for_user(request.user)
-    tx = Transaction.objects.filter(id=tx_id, farm=farm).first()
-    if not tx:
-        return JsonResponse({"ok": False, "error": "المعاملة غير موجودة."}, status=404)
-
-    if tx.status != TransactionStatus.POSTED:
-        return JsonResponse({"ok": False, "error": "لا يمكن الإلغاء إلا لعملية مرحّلة."}, status=400)
-
-    tx.status = TransactionStatus.CANCELED
-    tx.save(update_fields=["status"])
+    if not farm:
+        return JsonResponse({"ok": False, "error": "لا توجد منشأة (Farm)."}, status=400)
+    try:
+        services.cancel_transaction(farm=farm, tx_id=tx_id)
+    except services.ServiceError as err:
+        return _service_error_response(err)
     return JsonResponse({"ok": True})
 
 
 @require_POST
 @login_required
 @permission_required("transactions.add_transaction", raise_exception=True)
-@transaction.atomic
 def api_tx_return(request, tx_id: int):
     farm = _get_farm_for_user(request.user)
-    orig = Transaction.objects.prefetch_related("lines").filter(id=tx_id, farm=farm).first()
-    if not orig:
-        return JsonResponse({"ok": False, "error": "المعاملة غير موجودة."}, status=404)
-
-    if orig.status != TransactionStatus.POSTED:
-        return JsonResponse({"ok": False, "error": "لا يمكن عمل مرتجع إلا لعملية مرحّلة."}, status=400)
-
-    today = timezone.localdate()
-    ret = Transaction.objects.create(
-        farm=farm,
-        created_by=request.user,
-        tx_type=orig.tx_type,
-        status=TransactionStatus.POSTED,
-        date=today,
-        reference="",
-        is_return=True,
-        original_tx=orig,
-        payment_mode=PaymentMode.PAID,
-        amount_paid=Decimal("0.00"),
-        amount_due=Decimal("0.00"),
-        customer_name=orig.customer_name,
-        customer_phone=orig.customer_phone,
-        counterparty=orig.counterparty,
-        notes=f"مرتجع عن {orig.reference}",
-        total_amount=orig.total_amount,
-        due_date=None,
-    )
-    ret.reference = _make_reference("RT", today, ret.id)
-    ret.save(update_fields=["reference"])
-
-    for ln in orig.lines.all():
-        TransactionLine.objects.create(
-            transaction=ret,
-            line_type=ln.line_type,
-            description=f"مرتجع: {ln.description}",
-            livestock_kind=ln.livestock_kind,
-            livestock_class=ln.livestock_class,
-            quantity=ln.quantity,
-            unit_price=ln.unit_price,
-            animal=ln.animal,
-            group=ln.group,
-        )
-
-    ret.recalc_total()
-    ret.amount_paid = Decimal("0.00")
-    ret.amount_due = Decimal("0.00")
-    ret.payment_mode = PaymentMode.PAID
-    ret.due_date = None
-    ret.save(update_fields=["total_amount", "amount_paid", "amount_due", "payment_mode", "due_date", "updated_at"])
-
+    if not farm:
+        return JsonResponse({"ok": False, "error": "لا توجد منشأة (Farm)."}, status=400)
+    try:
+        ret = services.create_return(farm=farm, user=request.user, tx_id=tx_id)
+    except services.ServiceError as err:
+        return _service_error_response(err)
     return JsonResponse({"ok": True, "tx_id": ret.id, "preview_url": f"/reports/tx/{ret.id}/"})
