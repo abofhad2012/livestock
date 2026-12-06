@@ -137,6 +137,12 @@ class Transaction(models.Model):
         self.total_amount = Decimal(total).quantize(Decimal("0.01"))
         return self.total_amount
 
+    def has_posted_return(self) -> bool:
+        """هل لهذه العملية (غير المرتجعة) مرتجع مرحّل؟"""
+        if not self.pk or self.is_return:
+            return False
+        return self.return_txs.filter(status=TransactionStatus.POSTED).exists()
+
     def recalc_financials(self, *, terms_days: int = 30, save: bool = False) -> None:
         self.recalc_total()
 
@@ -147,6 +153,15 @@ class Transaction(models.Model):
         due = (self.total_amount - paid).quantize(Decimal("0.01"))
         if due < 0:
             due = Decimal("0.00")
+
+        # بيع له مرتجع مرحّل: المرتجع يعمل كإشعار دائن يسوّي الذمة بالكامل.
+        # لا نلمس السدادات (amount_paid يبقى كما هو)، ونُبقي طريقة الدفع
+        # وتاريخ الاستحقاق الأصليين للتوثيق. إلغاء المرتجع يعيد حساب الذمة.
+        if self.has_posted_return():
+            self.amount_due = Decimal("0.00")
+            if save and self.pk:
+                self.save(update_fields=["total_amount", "amount_paid", "amount_due", "updated_at"])
+            return
         self.amount_due = due
 
         self.payment_mode = PaymentMode.CREDIT if self.amount_due > 0 else PaymentMode.PAID

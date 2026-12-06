@@ -227,13 +227,7 @@ def api_ar_aging(request):
     as_of = _parse_date(request.GET.get("as_of")) or timezone.localdate()
 
     qs = (
-        Transaction.objects.filter(
-            farm=farm,
-            tx_type=TransactionType.SALE,
-            status=TransactionStatus.POSTED,
-            is_return=False,
-            amount_due__gt=0,
-        )
+        services.open_receivables(farm)
         .select_related("counterparty")
         .order_by("due_date", "date", "id")
         .all()
@@ -379,14 +373,8 @@ def api_client_whatsapp_reminder(request, pk: int):
 
     today = timezone.localdate()
     qs = (
-        Transaction.objects.filter(
-            farm=farm,
-            tx_type=TransactionType.SALE,
-            status=TransactionStatus.POSTED,
-            is_return=False,
-            counterparty=cp,
-            amount_due__gt=0,
-        )
+        services.open_receivables(farm)
+        .filter(counterparty=cp)
         .order_by("due_date", "date", "id")
         .all()
     )
@@ -466,14 +454,8 @@ def api_ar_clients_summary(request):
     buyers = buyers.order_by("name").all()
 
     open_qs = (
-        Transaction.objects.filter(
-            farm=farm,
-            tx_type=TransactionType.SALE,
-            status=TransactionStatus.POSTED,
-            is_return=False,
-            amount_due__gt=0,
-            counterparty__in=buyers,
-        )
+        services.open_receivables(farm)
+        .filter(counterparty__in=buyers)
         .select_related("counterparty")
         .order_by("counterparty_id", "due_date", "date", "id")
         .all()
@@ -743,4 +725,13 @@ def api_tx_return(request, tx_id: int):
         ret = services.create_return(farm=farm, user=request.user, tx_id=tx_id)
     except services.ServiceError as err:
         return _service_error_response(err)
-    return JsonResponse({"ok": True, "tx_id": ret.id, "preview_url": f"/reports/tx/{ret.id}/"})
+    refund_due = services.refund_due_for_return(ret)
+    body = {
+        "ok": True,
+        "tx_id": ret.id,
+        "preview_url": f"/reports/tx/{ret.id}/",
+        "refund_due": str(refund_due),
+    }
+    if refund_due > 0:
+        body["message"] = f"تم المرتجع. يستحق العميل استرداد {_fmt_money(refund_due, places=2)} ر.س مما دفعه."
+    return JsonResponse(body)
