@@ -270,8 +270,9 @@ class ReversalStockTests(_Base):
         self.assertFalse(Transaction.objects.filter(is_return=True).exists())
 
     def test_cancel_sale_restores_stock(self):
+        # بيع آجل لم يُدفع منه شيء: الإلغاء مسموح
         self.buy(10)
-        so, _ = self.sell(4)
+        so, _ = self.sell(4, payment_mode=PaymentMode.CREDIT, paid_amount="0", customer_name="محمد", customer_phone="0551234567")
         services.cancel_transaction(farm=self.farm, tx_id=so.id)
         self.assertEqual(self.stock(), 10)
 
@@ -351,10 +352,10 @@ class IdempotencyFullMatchTests(_Base):
 
     def test_retry_of_canceled_transaction_is_rejected(self):
         self.buy(10)
-        tx, _ = self.sell(3, idempotency_key="c-5")
+        tx, _ = self.sell(3, idempotency_key="c-5", payment_mode=PaymentMode.CREDIT, paid_amount="0", customer_name="محمد", customer_phone="0551234567")
         services.cancel_transaction(farm=self.farm, tx_id=tx.id)
         with self.assertRaises(services.ServiceError) as ctx:
-            self.sell(3, idempotency_key="c-5")
+            self.sell(3, idempotency_key="c-5", payment_mode=PaymentMode.CREDIT, paid_amount="0", customer_name="محمد", customer_phone="0551234567")
         self.assertEqual(ctx.exception.code, "idempotency_canceled")
         self.assertEqual(ctx.exception.status, 409)
         self.assertEqual(self.stock(), 10)
@@ -540,16 +541,29 @@ class PaymentServiceTests(_Base):
         self.pay(tx, "500")
         with self.assertRaises(services.ServiceError) as ctx:
             services.cancel_transaction(farm=self.farm, tx_id=tx.id)
-        self.assertEqual(ctx.exception.code, "has_collections")
+        self.assertEqual(ctx.exception.code, "has_payments")
         tx.refresh_from_db()
         self.assertEqual(tx.status, TransactionStatus.POSTED)
 
-    def test_cancel_cash_sale_with_only_auto_payment_still_allowed(self):
+    def test_cancel_cash_sale_is_blocked_use_return_instead(self):
         self.buy(10)
         tx, _ = self.sell(2)
-        services.cancel_transaction(farm=self.farm, tx_id=tx.id)
+        with self.assertRaises(services.ServiceError) as ctx:
+            services.cancel_transaction(farm=self.farm, tx_id=tx.id)
+        self.assertEqual(ctx.exception.code, "has_payments")
         tx.refresh_from_db()
-        self.assertEqual(tx.status, TransactionStatus.CANCELED)
+        self.assertEqual(tx.status, TransactionStatus.POSTED)
+        # التصحيح بالمرتجع يعيد الرصيد
+        services.create_return(farm=self.farm, user=self.user, tx_id=tx.id)
+        self.assertEqual(self.stock(), 10)
+
+    def test_cancel_credit_sale_with_initial_payment_is_blocked(self):
+        self.buy(10)
+        tx, _ = self.sell(2, payment_mode=PaymentMode.CREDIT, paid_amount="300",
+                          customer_name="محمد", customer_phone="0551234567")
+        with self.assertRaises(services.ServiceError) as ctx:
+            services.cancel_transaction(farm=self.farm, tx_id=tx.id)
+        self.assertEqual(ctx.exception.code, "has_payments")
 
 
 class PaymentEndpointTests(_Base):
@@ -661,7 +675,7 @@ class PaymentReviewFixTests(_Base):
         )
         with self.assertRaises(services.ServiceError) as ctx:
             services.cancel_transaction(farm=self.farm, tx_id=a.id)
-        self.assertEqual(ctx.exception.code, "has_collections")
+        self.assertEqual(ctx.exception.code, "has_payments")
 
     def test_auto_payments_are_flagged(self):
         po, _ = self.buy(10)

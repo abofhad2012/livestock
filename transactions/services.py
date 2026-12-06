@@ -745,9 +745,9 @@ def _add_payment_locked(*, farm, user, tx_id, amt, method, key):
     return pay, True
 
 
-def _has_collections(tx: Transaction) -> bool:
-    """سدادات لاحقة (تحصيل) غير الدفعة التلقائية المسجلة مع البيع."""
-    return tx.payments.filter(is_auto=False).exists()
+def _has_payments(tx: Transaction) -> bool:
+    """أي مبلغ مسجّل على العملية، سواء دُفع لحظة البيع أو حُصّل لاحقًا."""
+    return tx.payments.exists()
 
 
 # =========================
@@ -812,11 +812,12 @@ def cancel_transaction(*, farm, tx_id) -> Transaction:
             raise ServiceError("not_posted", "لا يمكن الإلغاء إلا لعملية مرحّلة.")
         if not tx.is_return and _has_posted_return(tx):
             raise ServiceError("has_returns", "لهذه العملية مرتجع مرحّل. ألغِ المرتجع أولًا.")
-        if tx.tx_type == TransactionType.SALE and not tx.is_return and _has_collections(tx):
-            # الإلغاء يُخرج العملية من التقارير، فتختفي مبالغ حُصّلت فعلًا من العميل
+        if tx.tx_type == TransactionType.SALE and not tx.is_return and _has_payments(tx):
+            # الإلغاء يُخرج العملية من التقارير، فتختفي مبالغ استُلمت من العميل.
+            # التصحيح يكون بالمرتجع: يعيد الرصيد ويُبقي المبلغ ظاهرًا كمستحق للعميل.
             raise ServiceError(
-                "has_collections",
-                "على هذه العملية سدادات محصّلة من العميل. لا يمكن إلغاؤها حتى لا تضيع المبالغ من التقارير.",
+                "has_payments",
+                "على هذه العملية مبالغ مسجّلة من العميل، فلا يمكن إلغاؤها. لتصحيحها استخدم المرتجع.",
             )
 
         _ensure_reversal_keeps_stock(farm, tx)
