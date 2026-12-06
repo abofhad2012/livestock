@@ -1,5 +1,5 @@
 import json
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal
 from urllib.parse import quote
 
@@ -11,14 +11,11 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from accounts.models import FarmMembership, Profile
-from core.models import Farm
-
+from . import services
 from .models import (
     Counterparty,
     CounterpartyType,
     LivestockClass,
-    LivestockKind,
-    LineType,
     Payment,
     PaymentMethod,
     PaymentMode,
@@ -98,27 +95,12 @@ def _parse_date(s: str | None) -> date | None:
         return None
 
 
-def _is_tlyan(kind: str) -> bool:
-    return kind in {LivestockKind.HARRI, LivestockKind.SAWAKNI, LivestockKind.NAIMI}
-
-
-def _normalize_cls(kind: str, cls: str) -> str:
-    if _is_tlyan(kind):
-        return cls
-    return LivestockClass.NONE
-
-
 def _make_reference(prefix: str, dt, tx_id: int) -> str:
     return f"{prefix}-{dt:%Y%m%d}-{tx_id:06d}"
 
 
 def _get_idempotency_key(request, payload: dict) -> str | None:
     return (payload.get("idempotency_key") or request.headers.get("X-Idempotency-Key") or "").strip() or None
-
-
-def _default_due_date(tx_date: date | None, terms_days: int = DEFAULT_TERMS_DAYS) -> date:
-    base = tx_date or timezone.localdate()
-    return base + timedelta(days=terms_days)
 
 
 def _normalize_sa_phone(phone: str) -> str:
@@ -142,41 +124,6 @@ def _wa_link(phone: str, message: str) -> str:
     if not p:
         return ""
     return f"https://wa.me/{p}?text={quote(message)}"
-
-
-def _available_qty(farm: Farm, kind: str, cls: str) -> Decimal:
-    """
-    الرصيد = (مشتريات - مبيعات) مع عكس الإشارة للمرتجعات is_return.
-    """
-    qs = (
-        TransactionLine.objects.filter(
-            transaction__farm=farm,
-            transaction__status=TransactionStatus.POSTED,
-            livestock_kind=kind,
-            livestock_class=cls,
-        )
-        .values("transaction__tx_type", "transaction__is_return")
-        .annotate(qty=Sum("quantity"))
-    )
-
-    avail = Decimal("0")
-    for r in qs:
-        qty = r["qty"] or Decimal("0")
-
-        if r["transaction__tx_type"] == TransactionType.PURCHASE:
-            sign = Decimal("1")
-        elif r["transaction__tx_type"] == TransactionType.SALE:
-            sign = Decimal("-1")
-        else:
-            continue
-
-        # المرتجع يعكس اتجاه العملية
-        if r["transaction__is_return"]:
-            sign *= Decimal("-1")
-
-        avail += sign * qty
-
-    return avail
 
 
 def _tx_recalc(tx: Transaction, *, terms_days: int = DEFAULT_TERMS_DAYS) -> None:
@@ -725,278 +672,25 @@ def api_ar_clients_summary(request):
 
 
 # =========================
-# Purchase
+# Purchase / Sale (عبر الخدمة الموحدة transactions/services.py)
 # =========================
-@require_POST
-@login_required
-@permission_required("transactions.add_transaction", raise_exception=True)
-@transaction.atomic
-def api_purchase(request):
-    payload = json.loads(request.body.decode("utf-8") or "{}")
+def _read_json(request):
+    try:
+        return json.loads(request.body.decode("utf-8") or "{}"), None
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, JsonResponse({"ok": False, "error": "بيانات الطلب غير صالحة."}, status=400)
 
-    farm = _get_farm_for_user(request.user)
-    if not farm:
-        return JsonResponse({"ok": False, "error": "لا توجد منشأة (Farm)."}, status=400)
 
-    idem = _get_idempotency_key(request, payload)
-    if idem:
-        existing = Transaction.objects.filter(farm=farm, idempotency_key=idem).first()
-        if existing:
-            return JsonResponse(
-                {
-                    "ok": True,
-                    "tx_id": existing.id,
-                    "total": str(existing.total_amount),
-                    "preview_url": f"/reports/tx/{existing.id}/",
-                    "pdf_url": f"/reports/tx/{existing.id}/pdf/",
-                }
-            )
+def _service_error_response(err: services.ServiceError) -> JsonResponse:
+    return JsonResponse({"ok": False, "error": err.message, "code": err.code, **err.extra}, status=err.status)
 
-    kind = payload.get("kind") or ""
-    cls = payload.get("cls") or ""
-    qty = _d(payload.get("quantity"), "0")
-    unit = _d(payload.get("unit_price"), "0")
 
-    isT = _is_tlyan(kind)
-
-    if kind not in LivestockKind.values:
-        return JsonResponse({"ok": False, "error": "اختر نوع المواشي."}, status=400)
-    if isT and cls not in {LivestockClass.JADH, LivestockClass.THANI}:
-        return JsonResponse({"ok": False, "error": "اختر الصنف (جذع/ثني) للطليان."}, status=400)
-    if qty <= 0 or unit <= 0:
-        return JsonResponse({"ok": False, "error": "الكمية وسعر الوحدة يجب أن تكون أكبر من صفر."}, status=400)
-
-    today = timezone.localdate()
-    total = (qty * unit).quantize(Decimal("0.01"))
-
-    tx = Transaction.objects.create(
-        farm=farm,
-        created_by=request.user,
-        tx_type=TransactionType.PURCHASE,
-        status=TransactionStatus.POSTED,
-        date=today,
-        reference="",
-        idempotency_key=idem,
-        is_return=False,
-        payment_mode=PaymentMode.PAID,
-        amount_paid=total,
-        amount_due=Decimal("0.00"),
-        total_amount=total,
-    )
-    tx.reference = _make_reference("PO", today, tx.id)
-    tx.save(update_fields=["reference"])
-
-    TransactionLine.objects.create(
-        transaction=tx,
-        line_type=LineType.ANIMAL,
-        livestock_kind=kind,
-        livestock_class=_normalize_cls(kind, cls),
-        quantity=qty,
-        unit_price=unit,
-        description=f"شراء - {dict(TransactionLine._meta.get_field('livestock_kind').choices).get(kind, kind)}",
-    )
-
-    Payment.objects.create(
-        farm=farm,
-        transaction=tx,
-        counterparty=None,
-        date=today,
-        amount=total,
-        method=PaymentMethod.CASH,
-        notes="دفعة شراء (تلقائي)",
-        created_by=request.user,
-    )
-
+def _tx_response(tx: Transaction) -> JsonResponse:
     return JsonResponse(
         {
             "ok": True,
             "tx_id": tx.id,
-            "total": str(tx.total_amount),
-            "preview_url": f"/reports/tx/{tx.id}/",
-            "pdf_url": f"/reports/tx/{tx.id}/pdf/",
-        }
-    )
-
-
-# =========================
-# Sale
-# =========================
-@require_POST
-@login_required
-@permission_required("transactions.add_transaction", raise_exception=True)
-@transaction.atomic
-def api_sale(request):
-    payload = json.loads(request.body.decode("utf-8") or "{}")
-
-    farm = _get_farm_for_user(request.user)
-    if not farm:
-        return JsonResponse({"ok": False, "error": "لا توجد منشأة (Farm)."}, status=400)
-
-    idem = _get_idempotency_key(request, payload)
-    if idem:
-        existing = Transaction.objects.filter(farm=farm, idempotency_key=idem).first()
-        if existing:
-            return JsonResponse(
-                {
-                    "ok": True,
-                    "tx_id": existing.id,
-                    "total": str(existing.total_amount),
-                    "paid": str(existing.amount_paid),
-                    "due": str(existing.amount_due),
-                    "preview_url": f"/reports/tx/{existing.id}/",
-                    "pdf_url": f"/reports/tx/{existing.id}/pdf/",
-                }
-            )
-
-    kind = payload.get("kind") or ""
-    cls = payload.get("cls") or ""
-    qty = _d(payload.get("quantity"), "0")
-    unit = _d(payload.get("unit_price"), "0")
-
-    paymode = payload.get("payment_mode") or PaymentMode.PAID
-    paid = _d(payload.get("paid_amount"), "0")
-
-    customer_name = (payload.get("customer_name") or "").strip()
-    customer_phone = (payload.get("customer_phone") or "").strip()
-
-    due_date = _parse_date((payload.get("due_date") or "").strip() or None)
-    terms_days = DEFAULT_TERMS_DAYS
-
-    method = payload.get("method") or payload.get("payment_method") or PaymentMethod.CASH
-    if method not in PaymentMethod.values:
-        method = PaymentMethod.CASH
-
-    isT = _is_tlyan(kind)
-
-    if kind not in LivestockKind.values:
-        return JsonResponse({"ok": False, "error": "اختر نوع المواشي."}, status=400)
-    if isT and cls not in {LivestockClass.JADH, LivestockClass.THANI}:
-        return JsonResponse({"ok": False, "error": "اختر الصنف (جذع/ثني) للطليان."}, status=400)
-    if qty <= 0 or unit <= 0:
-        return JsonResponse({"ok": False, "error": "الكمية وسعر الوحدة يجب أن تكون أكبر من صفر."}, status=400)
-    if paymode not in PaymentMode.values:
-        return JsonResponse({"ok": False, "error": "طريقة دفع غير صحيحة."}, status=400)
-
-    cls_norm = _normalize_cls(kind, cls)
-
-    available = _available_qty(farm, kind, cls_norm)
-    if qty > available:
-        return JsonResponse({"ok": False, "error": f"لا يمكن البيع فوق الرصيد. الرصيد الحالي: {available}"}, status=400)
-
-    today = timezone.localdate()
-    total = (qty * unit).quantize(Decimal("0.01"))
-
-    cp = None
-    if customer_phone:
-        cp = Counterparty.objects.filter(
-            farm=farm,
-            phone=customer_phone,
-            party_type=CounterpartyType.BUYER,
-        ).first()
-
-    if not cp and (customer_name or customer_phone):
-        name = customer_name or "عميل"
-        cp, _ = Counterparty.objects.get_or_create(
-            farm=farm,
-            name=name,
-            party_type=CounterpartyType.BUYER,
-            defaults={"phone": customer_phone},
-        )
-
-    if cp and customer_phone and (cp.phone or "") != customer_phone:
-        cp.phone = customer_phone
-        cp.save(update_fields=["phone"])
-
-    if paymode == PaymentMode.PAID:
-        amount_paid = total
-        amount_due = Decimal("0.00")
-    else:
-        amount_paid = min(total, max(Decimal("0.00"), paid))
-        amount_due = max(Decimal("0.00"), total - amount_paid)
-
-    if paymode == PaymentMode.CREDIT and amount_due > 0:
-        if not customer_phone:
-            return JsonResponse({"ok": False, "error": "رقم الجوال مطلوب عند البيع بالآجل."}, status=400)
-        if not cp:
-            return JsonResponse({"ok": False, "error": "تعذر إنشاء/ربط عميل لهذا الجوال."}, status=400)
-
-    if paymode == PaymentMode.CREDIT and amount_due > 0 and not due_date:
-        due_date = _default_due_date(today, terms_days)
-
-    if paymode == PaymentMode.CREDIT and amount_due > 0 and cp:
-        limit = getattr(cp, "credit_limit", None)
-        if limit is not None:
-            outstanding = (
-                Transaction.objects.filter(
-                    farm=farm,
-                    tx_type=TransactionType.SALE,
-                    status=TransactionStatus.POSTED,
-                    is_return=False,
-                    counterparty=cp,
-                    amount_due__gt=0,
-                ).aggregate(s=Sum("amount_due"))["s"]
-                or Decimal("0.00")
-            )
-            projected = Decimal(outstanding) + Decimal(amount_due)
-            if projected > Decimal(limit):
-                return JsonResponse(
-                    {
-                        "ok": False,
-                        "error": "تجاوز حد الائتمان لهذا العميل. لا يمكن إنشاء بيع آجل بهذا المبلغ.",
-                        "outstanding": str(outstanding),
-                        "credit_limit": str(limit),
-                        "projected": str(projected),
-                    },
-                    status=400,
-                )
-
-    tx = Transaction.objects.create(
-        farm=farm,
-        created_by=request.user,
-        tx_type=TransactionType.SALE,
-        status=TransactionStatus.POSTED,
-        date=today,
-        reference="",
-        idempotency_key=idem,
-        is_return=False,
-        counterparty=cp,
-        payment_mode=paymode,
-        amount_paid=amount_paid,
-        amount_due=amount_due,
-        due_date=due_date,
-        customer_name=customer_name,
-        customer_phone=customer_phone,
-        total_amount=total,
-    )
-    tx.reference = _make_reference("SO", today, tx.id)
-    tx.save(update_fields=["reference"])
-
-    TransactionLine.objects.create(
-        transaction=tx,
-        line_type=LineType.ANIMAL,
-        livestock_kind=kind,
-        livestock_class=cls_norm,
-        quantity=qty,
-        unit_price=unit,
-        description=f"بيع - {dict(TransactionLine._meta.get_field('livestock_kind').choices).get(kind, kind)}",
-    )
-
-    if amount_paid and amount_paid > 0:
-        Payment.objects.create(
-            farm=farm,
-            transaction=tx,
-            counterparty=cp,
-            date=today,
-            amount=amount_paid,
-            method=method,
-            notes="دفعة بيع (تلقائي)",
-            created_by=request.user,
-        )
-
-    return JsonResponse(
-        {
-            "ok": True,
-            "tx_id": tx.id,
+            "reference": tx.reference,
             "total": str(tx.total_amount),
             "paid": str(tx.amount_paid),
             "due": str(tx.amount_due),
@@ -1005,6 +699,73 @@ def api_sale(request):
             "pdf_url": f"/reports/tx/{tx.id}/pdf/",
         }
     )
+
+
+@require_POST
+@login_required
+@permission_required("transactions.add_transaction", raise_exception=True)
+def api_purchase(request):
+    payload, bad = _read_json(request)
+    if bad:
+        return bad
+
+    farm = _get_farm_for_user(request.user)
+    if not farm:
+        return JsonResponse({"ok": False, "error": "لا توجد منشأة (Farm)."}, status=400)
+
+    try:
+        tx, _created = services.create_purchase(
+            farm=farm,
+            user=request.user,
+            kind=payload.get("kind"),
+            cls=payload.get("cls") or payload.get("livestock_class"),
+            quantity=payload.get("quantity"),
+            unit_price=payload.get("unit_price"),
+            idempotency_key=_get_idempotency_key(request, payload),
+        )
+    except services.ServiceError as err:
+        return _service_error_response(err)
+
+    return _tx_response(tx)
+
+
+@require_POST
+@login_required
+@permission_required("transactions.add_transaction", raise_exception=True)
+def api_sale(request):
+    payload, bad = _read_json(request)
+    if bad:
+        return bad
+
+    farm = _get_farm_for_user(request.user)
+    if not farm:
+        return JsonResponse({"ok": False, "error": "لا توجد منشأة (Farm)."}, status=400)
+
+    raw_due = str(payload.get("due_date") or "").strip()
+    due_date = _parse_date(raw_due) if raw_due else None
+    if raw_due and not due_date:
+        return JsonResponse({"ok": False, "error": "تاريخ الاستحقاق غير صحيح."}, status=400)
+
+    try:
+        tx, _created = services.create_sale(
+            farm=farm,
+            user=request.user,
+            kind=payload.get("kind"),
+            cls=payload.get("cls") or payload.get("livestock_class"),
+            quantity=payload.get("quantity"),
+            unit_price=payload.get("unit_price"),
+            payment_mode=payload.get("payment_mode") or PaymentMode.PAID,
+            paid_amount=payload.get("paid_amount"),
+            method=payload.get("method") or payload.get("payment_method") or PaymentMethod.CASH,
+            customer_name=payload.get("customer_name"),
+            customer_phone=payload.get("customer_phone"),
+            due_date=due_date,
+            idempotency_key=_get_idempotency_key(request, payload),
+        )
+    except services.ServiceError as err:
+        return _service_error_response(err)
+
+    return _tx_response(tx)
 
 
 # =========================
