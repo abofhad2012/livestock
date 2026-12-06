@@ -726,3 +726,109 @@ class AutoPaymentBackfillTests(_Base):
         self.buy(10)
         return self.sell(2, payment_mode=PaymentMode.CREDIT, paid_amount="500",
                          customer_name="محمد", customer_phone="0551234567")
+
+
+class ReturnSettlesReceivableTests(_Base):
+    """المرتجع الكامل لبيع آجل يسوّي ذمة العميل دون حذف السدادات."""
+
+    CREDIT = dict(payment_mode=PaymentMode.CREDIT, customer_name="محمد", customer_phone="0551234567")
+
+    def setUp(self):
+        self.client.force_login(self.user)
+
+    def credit_sale(self, qty=2, paid="0"):
+        self.buy(10)
+        tx, _ = self.sell(qty, paid_amount=paid, **self.CREDIT)
+        return tx
+
+    def do_return(self, tx):
+        return services.create_return(farm=self.farm, user=self.user, tx_id=tx.id)
+
+    def aging_total(self):
+        r = self.client.get("/transactions/api/ar/aging/")
+        self.assertEqual(r.status_code, 200, r.content)
+        return r.json()["totals"]["total"]
+
+    def summary_item(self):
+        r = self.client.get("/transactions/api/ar/clients/summary/")
+        self.assertEqual(r.status_code, 200, r.content)
+        items = [it for it in r.json()["items"] if it["counterparty"]["name"] == "محمد"]
+        self.assertEqual(len(items), 1)
+        return items[0]
+
+    def test_credit_sale_return_clears_ar_aging_and_summary(self):
+        tx = self.credit_sale()
+        self.assertEqual(self.aging_total(), "2000.00")
+
+        self.do_return(tx)
+        tx.refresh_from_db()
+        self.assertEqual(tx.amount_due, Decimal("0.00"))
+        self.assertEqual(tx.total_amount, Decimal("2000.00"))
+        self.assertEqual(self.aging_total(), "0.00")
+        item = self.summary_item()
+        self.assertEqual(item["status"], "paid")
+        self.assertEqual(item["outstanding_raw"], "0.00")
+
+    def test_partially_paid_return_keeps_payments_and_reports_refund(self):
+        tx = self.credit_sale(paid="300")
+        services.add_payment(farm=self.farm, user=self.user, tx_id=tx.id, amount="200")
+        self.assertEqual(tx.payments.count(), 2)
+
+        r = self.client.post(f"/transactions/api/tx/{tx.id}/return/")
+        self.assertEqual(r.status_code, 200, r.content)
+        body = r.json()
+        self.assertEqual(body["refund_due"], "500.00")
+        self.assertIn("استرداد", body["message"])
+
+        tx.refresh_from_db()
+        # السدادات باقية والمحصّل ظاهر، والذمة صفر
+        self.assertEqual(tx.payments.count(), 2)
+        self.assertEqual(tx.amount_paid, Decimal("500.00"))
+        self.assertEqual(tx.amount_due, Decimal("0.00"))
+        self.assertEqual(self.aging_total(), "0.00")
+
+        # لا سداد إضافي على بيع مرتجع
+        with self.assertRaises(services.ServiceError) as ctx:
+            services.add_payment(farm=self.farm, user=self.user, tx_id=tx.id, amount="100")
+        self.assertEqual(ctx.exception.code, "returned")
+
+    def test_return_of_unpaid_credit_sale_has_no_refund(self):
+        tx = self.credit_sale()
+        r = self.client.post(f"/transactions/api/tx/{tx.id}/return/")
+        self.assertEqual(r.json()["refund_due"], "0.00")
+        self.assertNotIn("message", r.json())
+
+    def test_canceling_return_restores_receivable(self):
+        tx = self.credit_sale(paid="300")
+        ret = self.do_return(tx)
+        services.cancel_transaction(farm=self.farm, tx_id=ret.id)
+        tx.refresh_from_db()
+        self.assertEqual(tx.amount_due, Decimal("1700.00"))
+        self.assertEqual(tx.amount_paid, Decimal("300.00"))
+        self.assertEqual(self.aging_total(), "1700.00")
+
+    def test_legacy_return_with_stale_due_is_excluded_from_ar(self):
+        # بيانات قديمة: مرتجع مرحّل والبيع الأصلي ما زال يحمل متبقيًا
+        tx = self.credit_sale()
+        self.do_return(tx)
+        Transaction.objects.filter(pk=tx.pk).update(amount_due=Decimal("2000.00"))
+        self.assertEqual(self.aging_total(), "0.00")
+        self.assertEqual(services.open_receivables(self.farm).count(), 0)
+
+    def test_credit_limit_ignores_returned_sale(self):
+        cp = Counterparty.objects.create(
+            farm=self.farm, name="محمد", party_type=CounterpartyType.BUYER,
+            phone="0551234567", credit_limit=Decimal("2500.00"),
+        )
+        tx = self.credit_sale()  # 2000 آجل
+        self.assertEqual(tx.counterparty_id, cp.id)
+        with self.assertRaises(services.ServiceError) as ctx:
+            self.sell(1, paid_amount="0", **self.CREDIT)  # 2000 + 1000 > 2500
+        self.assertEqual(ctx.exception.code, "credit_limit_exceeded")
+
+        self.do_return(tx)
+        # بعد المرتجع لا تُحسب ذمة البيع المرتجَع، حتى لو بقيت قيمة قديمة
+        Transaction.objects.filter(pk=tx.pk).update(amount_due=Decimal("2000.00"))
+        new_tx, created = self.sell(2, paid_amount="0", **self.CREDIT)  # 2000 ≤ 2500
+        self.assertTrue(created)
+        self.assertEqual(new_tx.amount_due, Decimal("2000.00"))
