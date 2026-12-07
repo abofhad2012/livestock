@@ -1,6 +1,6 @@
 from decimal import Decimal, InvalidOperation
 
-from django.db.models import Count, Q, Sum
+from django.db.models import Case, Count, DecimalField, F, Q, Sum, When
 from django.utils import timezone
 
 from rest_framework import status
@@ -95,17 +95,24 @@ def _signed_stock_quantity_for_farm(farm):
 
 
 def _amounts_for_farm_period(farm, date_from, date_to):
+    """إجمالي المشتريات والمبيعات صافيًا: المرتجع يُطرح في تاريخه."""
     line_qs = TransactionLine.objects.filter(
         transaction__farm=farm,
         transaction__status=TransactionStatus.POSTED,
-        transaction__is_return=False,
         transaction__date__range=[date_from, date_to],
+    )
+    signed_amount = Sum(
+        Case(
+            When(transaction__is_return=True, then=-F("amount")),
+            default=F("amount"),
+            output_field=DecimalField(max_digits=16, decimal_places=2),
+        )
     )
 
     purchases_total = (
         line_qs
         .filter(transaction__tx_type=TransactionType.PURCHASE)
-        .aggregate(total=Sum("amount"))
+        .aggregate(total=signed_amount)
         ["total"]
         or Decimal("0.00")
     )
@@ -113,7 +120,7 @@ def _amounts_for_farm_period(farm, date_from, date_to):
     sales_total = (
         line_qs
         .filter(transaction__tx_type=TransactionType.SALE)
-        .aggregate(total=Sum("amount"))
+        .aggregate(total=signed_amount)
         ["total"]
         or Decimal("0.00")
     )
@@ -191,8 +198,9 @@ def summary(request):
         date__range=[date_from, date_to],
     )
 
-    purchases_count = tx_qs.filter(tx_type=TransactionType.PURCHASE).count()
-    sales_count = tx_qs.filter(tx_type=TransactionType.SALE).count()
+    # العدّ للعمليات الأصلية فقط؛ المرتجعات لا تُعد بيعًا أو شراءً جديدًا
+    purchases_count = tx_qs.filter(tx_type=TransactionType.PURCHASE, is_return=False).count()
+    sales_count = tx_qs.filter(tx_type=TransactionType.SALE, is_return=False).count()
 
     purchases_total, sales_total = _amounts_for_farm_period(
         farm,

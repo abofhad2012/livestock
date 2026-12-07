@@ -176,10 +176,11 @@ def transaction_pdf_bytes(tx) -> bytes:
     y = h - 18 * mm
 
     tx_type = str(getattr(tx, "tx_type", "") or "")
+    is_return = bool(getattr(tx, "is_return", False))
     if tx_type == "SALE":
-        title = "فاتورة بيع"
+        title = "مرتجع بيع" if is_return else "فاتورة بيع"
     elif tx_type == "PURCHASE":
-        title = "فاتورة شراء"
+        title = "مرتجع شراء" if is_return else "فاتورة شراء"
     else:
         title = "سند عملية"
 

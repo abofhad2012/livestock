@@ -4,11 +4,15 @@
 """
 
 import json
+from datetime import timedelta
 from decimal import Decimal
+from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
+from django.core.exceptions import ValidationError
 from django.test import TestCase
+from django.utils import timezone
 
 from accounts.models import FarmMembership, Profile, UserRole
 from core.models import Farm
@@ -18,6 +22,7 @@ from transactions.models import (
     CounterpartyType,
     LivestockClass,
     LivestockKind,
+    Payment,
     PaymentMode,
     Transaction,
     TransactionStatus,
@@ -726,3 +731,319 @@ class AutoPaymentBackfillTests(_Base):
         self.buy(10)
         return self.sell(2, payment_mode=PaymentMode.CREDIT, paid_amount="500",
                          customer_name="محمد", customer_phone="0551234567")
+
+
+class ReturnSettlesReceivableTests(_Base):
+    """المرتجع الكامل لبيع آجل يسوّي ذمة العميل دون حذف السدادات."""
+
+    CREDIT = dict(payment_mode=PaymentMode.CREDIT, customer_name="محمد", customer_phone="0551234567")
+
+    def setUp(self):
+        self.client.force_login(self.user)
+
+    def credit_sale(self, qty=2, paid="0"):
+        self.buy(10)
+        tx, _ = self.sell(qty, paid_amount=paid, **self.CREDIT)
+        return tx
+
+    def do_return(self, tx):
+        return services.create_return(farm=self.farm, user=self.user, tx_id=tx.id)
+
+    def aging_total(self):
+        r = self.client.get("/transactions/api/ar/aging/")
+        self.assertEqual(r.status_code, 200, r.content)
+        return r.json()["totals"]["total"]
+
+    def summary_item(self):
+        r = self.client.get("/transactions/api/ar/clients/summary/")
+        self.assertEqual(r.status_code, 200, r.content)
+        items = [it for it in r.json()["items"] if it["counterparty"]["name"] == "محمد"]
+        self.assertEqual(len(items), 1)
+        return items[0]
+
+    def test_credit_sale_return_clears_ar_aging_and_summary(self):
+        tx = self.credit_sale()
+        self.assertEqual(self.aging_total(), "2000.00")
+
+        self.do_return(tx)
+        tx.refresh_from_db()
+        self.assertEqual(tx.amount_due, Decimal("0.00"))
+        self.assertEqual(tx.total_amount, Decimal("2000.00"))
+        self.assertEqual(self.aging_total(), "0.00")
+        item = self.summary_item()
+        self.assertEqual(item["status"], "paid")
+        self.assertEqual(item["outstanding_raw"], "0.00")
+
+    def test_partially_paid_return_keeps_payments_and_reports_refund(self):
+        tx = self.credit_sale(paid="300")
+        services.add_payment(farm=self.farm, user=self.user, tx_id=tx.id, amount="200")
+        self.assertEqual(tx.payments.count(), 2)
+
+        r = self.client.post(f"/transactions/api/tx/{tx.id}/return/")
+        self.assertEqual(r.status_code, 200, r.content)
+        body = r.json()
+        self.assertEqual(body["refund_due"], "500.00")
+        self.assertIn("استرداد", body["message"])
+
+        tx.refresh_from_db()
+        # السدادات باقية والمحصّل ظاهر، والذمة صفر
+        self.assertEqual(tx.payments.count(), 2)
+        self.assertEqual(tx.amount_paid, Decimal("500.00"))
+        self.assertEqual(tx.amount_due, Decimal("0.00"))
+        self.assertEqual(self.aging_total(), "0.00")
+
+        # لا سداد إضافي على بيع مرتجع
+        with self.assertRaises(services.ServiceError) as ctx:
+            services.add_payment(farm=self.farm, user=self.user, tx_id=tx.id, amount="100")
+        self.assertEqual(ctx.exception.code, "returned")
+
+    def test_return_of_unpaid_credit_sale_has_no_refund(self):
+        tx = self.credit_sale()
+        r = self.client.post(f"/transactions/api/tx/{tx.id}/return/")
+        self.assertEqual(r.json()["refund_due"], "0.00")
+        self.assertNotIn("message", r.json())
+
+    def test_canceling_return_restores_receivable(self):
+        tx = self.credit_sale(paid="300")
+        ret = self.do_return(tx)
+        services.cancel_transaction(farm=self.farm, tx_id=ret.id)
+        tx.refresh_from_db()
+        self.assertEqual(tx.amount_due, Decimal("1700.00"))
+        self.assertEqual(tx.amount_paid, Decimal("300.00"))
+        self.assertEqual(self.aging_total(), "1700.00")
+
+    def test_legacy_return_with_stale_due_is_excluded_from_ar(self):
+        # بيانات قديمة: مرتجع مرحّل والبيع الأصلي ما زال يحمل متبقيًا
+        tx = self.credit_sale()
+        self.do_return(tx)
+        Transaction.objects.filter(pk=tx.pk).update(amount_due=Decimal("2000.00"))
+        self.assertEqual(self.aging_total(), "0.00")
+        self.assertEqual(services.open_receivables(self.farm).count(), 0)
+
+    def test_credit_limit_ignores_returned_sale(self):
+        cp = Counterparty.objects.create(
+            farm=self.farm, name="محمد", party_type=CounterpartyType.BUYER,
+            phone="0551234567", credit_limit=Decimal("2500.00"),
+        )
+        tx = self.credit_sale()  # 2000 آجل
+        self.assertEqual(tx.counterparty_id, cp.id)
+        with self.assertRaises(services.ServiceError) as ctx:
+            self.sell(1, paid_amount="0", **self.CREDIT)  # 2000 + 1000 > 2500
+        self.assertEqual(ctx.exception.code, "credit_limit_exceeded")
+
+        self.do_return(tx)
+        # بعد المرتجع لا تُحسب ذمة البيع المرتجَع، حتى لو بقيت قيمة قديمة
+        Transaction.objects.filter(pk=tx.pk).update(amount_due=Decimal("2000.00"))
+        new_tx, created = self.sell(2, paid_amount="0", **self.CREDIT)  # 2000 ≤ 2500
+        self.assertTrue(created)
+        self.assertEqual(new_tx.amount_due, Decimal("2000.00"))
+
+
+class PreviewButtonsTests(_Base):
+    """صفحة معاينة العملية تعرض الإلغاء أو المرتجع حسب نفس قواعد الخدمة."""
+
+    def setUp(self):
+        self.user.user_permissions.add(
+            *Permission.objects.filter(
+                content_type__app_label="transactions",
+                codename__in=["change_transaction", "add_transaction", "view_transaction"],
+            )
+        )
+        self.client.force_login(self.user)
+
+    def page(self, tx):
+        r = self.client.get(f"/reports/tx/{tx.id}/")
+        self.assertEqual(r.status_code, 200)
+        return r.content.decode("utf-8")
+
+    def test_cash_sale_shows_return_not_cancel(self):
+        self.buy(10)
+        tx, _ = self.sell(2)
+        html = self.page(tx)
+        self.assertNotIn('id="cancelTxForm"', html)
+        self.assertIn('id="returnTxForm"', html)
+        self.assertIn("لا يمكن إلغاؤها", html)
+
+    def test_unpaid_credit_sale_shows_cancel_and_return(self):
+        self.buy(10)
+        tx, _ = self.sell(2, payment_mode=PaymentMode.CREDIT, paid_amount="0",
+                          customer_name="محمد", customer_phone="0551234567")
+        html = self.page(tx)
+        self.assertIn('id="cancelTxForm"', html)
+        self.assertIn('id="returnTxForm"', html)
+        self.assertNotIn("لا يمكن إلغاؤها", html)
+
+    def test_returned_sale_and_return_itself(self):
+        self.buy(10)
+        tx, _ = self.sell(2)
+        ret = services.create_return(farm=self.farm, user=self.user, tx_id=tx.id)
+        html = self.page(tx)
+        self.assertNotIn('id="cancelTxForm"', html)
+        self.assertNotIn('id="returnTxForm"', html)
+        html = self.page(ret)
+        self.assertIn('id="cancelTxForm"', html)   # المرتجع نفسه يُلغى
+        self.assertNotIn('id="returnTxForm"', html)
+
+
+class ReturnReviewFixTests(_Base):
+    """مراجعة PR #3: صافي التقارير، أنواع المرتجع، تكرار الطلب، الصلاحيات، حارس السداد، المعاينة."""
+
+    CREDIT = dict(payment_mode=PaymentMode.CREDIT, customer_name="محمد", customer_phone="0551234567")
+
+    def setUp(self):
+        self.client.force_login(self.user)
+        self.today = timezone.localdate()
+
+    def do_return(self, tx):
+        return services.create_return(farm=self.farm, user=self.user, tx_id=tx.id)
+
+    # --- صافي التقارير: المرتجع يُطرح في تاريخه ---
+    def test_period_totals_net_return_on_its_date(self):
+        from reports.views import period_totals
+
+        self.buy(10)  # 8000
+        tx, _ = self.sell(2)  # 2000
+        self.do_return(tx)
+        t = period_totals(self.farm, Transaction.objects.none(), self.today, self.today)
+        self.assertEqual(t["sales_total"], Decimal("0.00"))
+        self.assertEqual(t["purchases_total"], Decimal("8000.00"))
+
+    def test_sale_in_earlier_period_stays_and_return_reduces_its_own_period(self):
+        from reports.views import period_totals
+
+        self.buy(10)
+        tx, _ = self.sell(2)
+        last_month = self.today - timedelta(days=40)
+        Transaction.objects.filter(pk=tx.pk).update(date=last_month)
+        self.do_return(tx)
+        old = period_totals(self.farm, Transaction.objects.none(), last_month, last_month)
+        self.assertEqual(old["sales_total"], Decimal("2000.00"))
+        now = period_totals(self.farm, Transaction.objects.none(), self.today, self.today)
+        self.assertEqual(now["sales_total"], Decimal("-2000.00"))
+
+    def test_due_total_excludes_returned_credit_sale(self):
+        from reports.views import period_totals
+
+        self.buy(10)
+        tx, _ = self.sell(2, paid_amount="0", **self.CREDIT)
+        t = period_totals(self.farm, Transaction.objects.none(), self.today, self.today)
+        self.assertEqual(t["due_total"], Decimal("2000.00"))
+        self.do_return(tx)
+        Transaction.objects.filter(pk=tx.pk).update(amount_due=Decimal("2000.00"))  # بيانات قديمة
+        t = period_totals(self.farm, Transaction.objects.none(), self.today, self.today)
+        self.assertEqual(t["due_total"], Decimal("0.00"))
+
+    def test_api_summary_sales_total_net_of_return(self):
+        from rest_framework.authtoken.models import Token
+
+        token, _ = Token.objects.get_or_create(user=self.user)
+        self.buy(10)
+        tx, _ = self.sell(2)
+        self.sell(1)
+        self.do_return(tx)
+        r = self.client.get("/api/reports/summary/", HTTP_AUTHORIZATION=f"Token {token.key}")
+        self.assertEqual(r.status_code, 200, r.content)
+        totals = r.json()["totals"]
+        self.assertEqual(totals["sales_total"], "1000.00")
+        self.assertEqual(totals["sales_count"], 2)  # المرتجع لا يُعد بيعًا
+
+    def test_summary_page_shows_net_sales(self):
+        self.buy(10)
+        tx, _ = self.sell(2)
+        self.do_return(tx)
+        from reports.views import _build_summary_data
+
+        data = _build_summary_data(self.user, self.today, self.today)
+        self.assertEqual(data["sales_total"], Decimal("0.00"))
+
+    # --- أنواع قابلة للإرجاع ---
+    def test_non_sale_purchase_is_not_returnable(self):
+        exp = Transaction.objects.create(
+            farm=self.farm, tx_type=TransactionType.EXPENSE, date=self.today,
+            status=TransactionStatus.POSTED, reference="EXP-1",
+        )
+        self.assertFalse(services.reversal_options(exp)["can_return"])
+        with self.assertRaises(services.ServiceError) as ctx:
+            self.do_return(exp)
+        self.assertEqual(ctx.exception.code, "not_returnable")
+
+    # --- تكرار طلب المرتجع آمن ---
+    def test_replayed_return_request_is_idempotent(self):
+        self.buy(10)
+        tx, _ = self.sell(2)
+        r1 = self.client.post(f"/transactions/api/tx/{tx.id}/return/")
+        self.assertEqual(r1.status_code, 200, r1.content)
+        self.assertFalse(r1.json()["idempotent"])
+        r2 = self.client.post(f"/transactions/api/tx/{tx.id}/return/")
+        self.assertEqual(r2.status_code, 200, r2.content)
+        self.assertTrue(r2.json()["idempotent"])
+        self.assertEqual(r2.json()["tx_id"], r1.json()["tx_id"])
+        self.assertEqual(tx.return_txs.count(), 1)
+
+    # --- مبلغ الاسترداد يحتاج صلاحية العرض ---
+    def test_refund_due_hidden_without_view_permission(self):
+        self.buy(10)
+        tx, _ = self.sell(2)
+        User = get_user_model()
+        clerk = User.objects.create_user(username="clerk", password="pass12345")
+        Profile.objects.create(user=clerk, farm=self.farm, role=UserRole.OWNER)
+        FarmMembership.objects.create(user=clerk, farm=self.farm, role=UserRole.OWNER)
+        clerk.user_permissions.add(Permission.objects.get(
+            content_type__app_label="transactions", codename="add_transaction"))
+        self.client.force_login(clerk)
+        r = self.client.post(f"/transactions/api/tx/{tx.id}/return/")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertNotIn("refund_due", r.json())
+        self.assertNotIn("message", r.json())
+
+    # --- حارس السداد في النموذج (الإدارة والكتابة المباشرة) ---
+    def test_payment_model_blocks_new_payment_on_returned_sale(self):
+        self.buy(10)
+        tx, _ = self.sell(2, paid_amount="0", **self.CREDIT)
+        self.do_return(tx)
+        p = Payment(transaction=tx, amount=Decimal("100.00"), date=self.today)
+        with self.assertRaises(ValidationError):
+            p.full_clean()
+        with self.assertRaises(ValidationError):
+            p.save()
+        self.assertEqual(tx.payments.count(), 0)
+
+    def test_existing_payment_on_returned_sale_can_still_be_saved(self):
+        self.buy(10)
+        tx, _ = self.sell(2)  # نقدي بسداد تلقائي
+        self.do_return(tx)
+        p = tx.payments.first()
+        p.notes = "تعديل ملاحظة"
+        p.save()  # تعديل سجل قائم مسموح
+
+    # --- المعاينة و PDF ---
+    def test_return_preview_labels_and_refund(self):
+        self.user.user_permissions.add(Permission.objects.get(
+            content_type__app_label="transactions", codename="change_transaction"))
+        self.buy(10)
+        tx, _ = self.sell(2)
+        ret = self.do_return(tx)
+        r = self.client.get(f"/reports/tx/{ret.id}/")
+        self.assertEqual(r.status_code, 200)
+        html = r.content.decode("utf-8")
+        self.assertIn("مرتجع بيع", html)
+        self.assertIn(f'href="/reports/tx/{tx.id}/"', html)
+        self.assertRegex(html, r"استرداد 2000[.,]00")
+
+    def test_pdf_title_for_return(self):
+        from reports import pdf_utils
+
+        self.buy(10)
+        tx, _ = self.sell(2)
+        ret = self.do_return(tx)
+        titles = []
+        orig = pdf_utils._draw_r
+
+        def spy(c, x, y, text, *a, **kw):
+            titles.append(text)
+            return orig(c, x, y, text, *a, **kw)
+
+        with mock.patch.object(pdf_utils, "_draw_r", spy):
+            pdf_utils.transaction_pdf_bytes(ret)
+        self.assertIn("مرتجع بيع", titles)
+        self.assertNotIn("فاتورة بيع", titles)

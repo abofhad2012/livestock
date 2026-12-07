@@ -2,6 +2,7 @@
 from decimal import Decimal
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import Q, Sum
 from django.utils import timezone
@@ -137,6 +138,12 @@ class Transaction(models.Model):
         self.total_amount = Decimal(total).quantize(Decimal("0.01"))
         return self.total_amount
 
+    def has_posted_return(self) -> bool:
+        """هل لهذه العملية (غير المرتجعة) مرتجع مرحّل؟"""
+        if not self.pk or self.is_return:
+            return False
+        return self.return_txs.filter(status=TransactionStatus.POSTED).exists()
+
     def recalc_financials(self, *, terms_days: int = 30, save: bool = False) -> None:
         self.recalc_total()
 
@@ -147,6 +154,15 @@ class Transaction(models.Model):
         due = (self.total_amount - paid).quantize(Decimal("0.01"))
         if due < 0:
             due = Decimal("0.00")
+
+        # بيع له مرتجع مرحّل: المرتجع يعمل كإشعار دائن يسوّي الذمة بالكامل.
+        # لا نلمس السدادات (amount_paid يبقى كما هو)، ونُبقي طريقة الدفع
+        # وتاريخ الاستحقاق الأصليين للتوثيق. إلغاء المرتجع يعيد حساب الذمة.
+        if self.has_posted_return():
+            self.amount_due = Decimal("0.00")
+            if save and self.pk:
+                self.save(update_fields=["total_amount", "amount_paid", "amount_due", "updated_at"])
+            return
         self.amount_due = due
 
         self.payment_mode = PaymentMode.CREDIT if self.amount_due > 0 else PaymentMode.PAID
@@ -271,10 +287,27 @@ class Payment(models.Model):
     def __str__(self) -> str:
         return f"{self.amount} @ {self.date} (Tx {self.transaction_id})"
 
+    RETURNED_SALE_ERROR = "تم عمل مرتجع لهذه العملية، فلا يمكن تسجيل سداد عليها."
+
+    def _is_new_payment_on_returned_sale(self) -> bool:
+        if self.pk or not self.transaction_id:
+            return False
+        tx = self.transaction
+        return tx.tx_type == TransactionType.SALE and tx.has_posted_return()
+
+    def clean(self):
+        # لوحة الإدارة: رسالة واضحة في النموذج بدل خطأ خادم
+        super().clean()
+        if self._is_new_payment_on_returned_sale():
+            raise ValidationError(self.RETURNED_SALE_ERROR)
+
     def save(self, *args, **kwargs):
         # نموذج لوحة الإدارة يرسل "" للمفتاح الفارغ؛ نخزنه NULL حتى لا يتعارض مع القيد الفريد
         if not (self.idempotency_key or "").strip():
             self.idempotency_key = None
+        # آخر خط دفاع لأي كاتب مباشر (الإدارة، سكربتات): لا سداد على بيع مُرجع
+        if self._is_new_payment_on_returned_sale():
+            raise ValidationError(self.RETURNED_SALE_ERROR)
         if self.transaction_id:
             self.farm = self.transaction.farm
             if self.counterparty_id is None:

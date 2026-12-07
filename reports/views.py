@@ -2,13 +2,14 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from django.contrib.auth.decorators import login_required, permission_required
-from django.db.models import Q, Sum
+from django.db.models import Case, DecimalField, F, Q, Sum, When
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, render
 from django.utils import timezone
 
 from accounts.models import FarmMembership, Profile
 from transactions.models import Transaction, TransactionLine, TransactionStatus, TransactionType
+from transactions.services import open_receivables, refund_due_for_return, reversal_options
 
 from .pdf_fonts import register_arabic_fonts
 from .pdf_utils import summary_pdf_bytes, transaction_pdf_bytes
@@ -83,6 +84,64 @@ def _tx_base_qs(user, date_from: date, date_to: date):
     return farm, qs
 
 
+def _signed(field: str, *, via_transaction: bool):
+    """
+    قيمة موجبة للعملية العادية وسالبة للمرتجع.
+    المرتجع يُطرح في تاريخه هو (وليس تاريخ البيع/الشراء الأصلي).
+    """
+    flag = "transaction__is_return" if via_transaction else "is_return"
+    return Case(
+        When(**{flag: True}, then=-F(field)),
+        default=F(field),
+        output_field=DecimalField(max_digits=16, decimal_places=2),
+    )
+
+
+def _period_qs_with_returns(farm, date_from: date, date_to: date):
+    """العمليات المرحّلة في الفترة، شاملة المرتجعات (للمجاميع الصافية)."""
+    if not farm:
+        return Transaction.objects.none()
+    return Transaction.objects.filter(
+        farm=farm,
+        date__range=[date_from, date_to],
+        status=TransactionStatus.POSTED,
+    )
+
+
+def _period_lines_with_returns(farm, date_from: date, date_to: date):
+    if not farm:
+        return TransactionLine.objects.none()
+    return TransactionLine.objects.filter(
+        transaction__farm=farm,
+        transaction__status=TransactionStatus.POSTED,
+        transaction__date__range=[date_from, date_to],
+    )
+
+
+def period_totals(farm, qs, date_from: date, date_to: date) -> dict:
+    """
+    مجاميع الفترة:
+    - المبيعات والمشتريات صافية بعد طرح المرتجعات المؤرخة في الفترة.
+    - المحصّل من العمليات غير المرتجعة (المال المستلم يبقى ظاهرًا).
+    - المتبقي من الذمم المفتوحة فقط (البيع المُرجع لا يُعد دينًا).
+    """
+    all_qs = _period_qs_with_returns(farm, date_from, date_to)
+    net_total = Sum(_signed("total_amount", via_transaction=False))
+    sales_total = all_qs.filter(tx_type=TransactionType.SALE).aggregate(s=net_total)["s"] or Decimal("0.00")
+    purchases_total = all_qs.filter(tx_type=TransactionType.PURCHASE).aggregate(s=net_total)["s"] or Decimal("0.00")
+    paid_total = qs.aggregate(s=Sum("amount_paid"))["s"] or Decimal("0.00")
+    due_total = (
+        open_receivables(farm).filter(date__range=[date_from, date_to]).aggregate(s=Sum("amount_due"))["s"]
+        if farm else None
+    ) or Decimal("0.00")
+    return {
+        "sales_total": Decimal(sales_total),
+        "purchases_total": Decimal(purchases_total),
+        "paid_total": Decimal(paid_total),
+        "due_total": Decimal(due_total),
+    }
+
+
 def _build_breakdown(farm, date_from: date, date_to: date):
     if not farm:
         return []
@@ -90,20 +149,17 @@ def _build_breakdown(farm, date_from: date, date_to: date):
     kind_map = dict(TransactionLine._meta.get_field("livestock_kind").choices)
     cls_map = dict(TransactionLine._meta.get_field("livestock_class").choices)
 
-    line_qs = TransactionLine.objects.filter(
-        transaction__farm=farm,
-        transaction__status=TransactionStatus.POSTED,
-        transaction__is_return=False,
-        transaction__date__range=[date_from, date_to],
-    )
+    line_qs = _period_lines_with_returns(farm, date_from, date_to)
+    qty = _signed("quantity", via_transaction=True)
+    amt = _signed("amount", via_transaction=True)
 
     grouped = (
         line_qs.values("livestock_kind", "livestock_class")
         .annotate(
-            buy_qty=Sum("quantity", filter=Q(transaction__tx_type=TransactionType.PURCHASE)),
-            sell_qty=Sum("quantity", filter=Q(transaction__tx_type=TransactionType.SALE)),
-            buy_amt=Sum("amount", filter=Q(transaction__tx_type=TransactionType.PURCHASE)),
-            sell_amt=Sum("amount", filter=Q(transaction__tx_type=TransactionType.SALE)),
+            buy_qty=Sum(qty, filter=Q(transaction__tx_type=TransactionType.PURCHASE)),
+            sell_qty=Sum(qty, filter=Q(transaction__tx_type=TransactionType.SALE)),
+            buy_amt=Sum(amt, filter=Q(transaction__tx_type=TransactionType.PURCHASE)),
+            sell_amt=Sum(amt, filter=Q(transaction__tx_type=TransactionType.SALE)),
         )
         .order_by("livestock_kind", "livestock_class")
     )
@@ -157,29 +213,14 @@ def _build_summary_data(user, date_from: date, date_to: date):
 
     farm, qs = _tx_base_qs(user, date_from, date_to)
     qs = qs.order_by("-date", "-id")
-
-    sales_total = (
-        qs.filter(tx_type=TransactionType.SALE)
-        .aggregate(s=Sum("total_amount"))["s"]
-        or Decimal("0.00")
-    )
-    purchases_total = (
-        qs.filter(tx_type=TransactionType.PURCHASE)
-        .aggregate(s=Sum("total_amount"))["s"]
-        or Decimal("0.00")
-    )
-    paid_total = qs.aggregate(s=Sum("amount_paid"))["s"] or Decimal("0.00")
-    due_total = qs.aggregate(s=Sum("amount_due"))["s"] or Decimal("0.00")
+    totals = period_totals(farm, qs, date_from, date_to)
 
     return {
         "farm": farm,
         "qs": qs,
         "date_from": date_from,
         "date_to": date_to,
-        "sales_total": sales_total,
-        "purchases_total": purchases_total,
-        "paid_total": paid_total,
-        "due_total": due_total,
+        **totals,
         "breakdown": _build_breakdown(farm, date_from, date_to),
         "farm_name": getattr(farm, "name", "") or "محاسبة المواشي",
     }
@@ -295,10 +336,16 @@ def tx_preview(request, tx_id: int):
         pk=tx_id,
     )
 
+    refund_due = (
+        refund_due_for_return(tx)
+        if tx.is_return and tx.status == TransactionStatus.POSTED
+        else None
+    )
+
     return render(
         request,
         "reports/tx_preview.html",
-        {"tx": tx, "line": tx.lines.first()},
+        {"tx": tx, "line": tx.lines.first(), "refund_due": refund_due, **reversal_options(tx)},
     )
 
 
@@ -340,13 +387,11 @@ def analytics(request):
 
     farm, qs = _tx_base_qs(request.user, date_from, date_to)
 
-    sales_qs = qs.filter(tx_type=TransactionType.SALE)
-    purchases_qs = qs.filter(tx_type=TransactionType.PURCHASE)
-
-    sales_total = sales_qs.aggregate(s=Sum("total_amount"))["s"] or Decimal("0.00")
-    purchases_total = purchases_qs.aggregate(s=Sum("total_amount"))["s"] or Decimal("0.00")
-    paid_total = qs.aggregate(s=Sum("amount_paid"))["s"] or Decimal("0.00")
-    due_total = qs.aggregate(s=Sum("amount_due"))["s"] or Decimal("0.00")
+    totals = period_totals(farm, qs, date_from, date_to)
+    sales_total = totals["sales_total"]
+    purchases_total = totals["purchases_total"]
+    paid_total = totals["paid_total"]
+    due_total = totals["due_total"]
 
     net_cash = (paid_total - purchases_total).quantize(Decimal("0.01"))
     net_profit_simple = (sales_total - purchases_total).quantize(Decimal("0.01"))
@@ -354,18 +399,13 @@ def analytics(request):
     kind_map = dict(TransactionLine._meta.get_field("livestock_kind").choices)
     cls_map = dict(TransactionLine._meta.get_field("livestock_class").choices)
 
-    if farm:
-        line_qs = TransactionLine.objects.filter(
-            transaction__farm=farm,
-            transaction__status=TransactionStatus.POSTED,
-            transaction__is_return=False,
-            transaction__date__range=[date_from, date_to],
-        )
-    else:
-        line_qs = TransactionLine.objects.none()
+    line_qs = _period_lines_with_returns(farm, date_from, date_to)
     grouped = (
         line_qs.values("livestock_kind", "livestock_class", "transaction__tx_type")
-        .annotate(qty=Sum("quantity"), amt=Sum("amount"))
+        .annotate(
+            qty=Sum(_signed("quantity", via_transaction=True)),
+            amt=Sum(_signed("amount", via_transaction=True)),
+        )
         .order_by("livestock_kind", "livestock_class")
     )
 

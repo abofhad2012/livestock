@@ -156,8 +156,11 @@
 
       <div class="row" style="justify-content:space-between;align-items:center">
         <div>
-          <h2 style="margin:0">{{ tx.get_tx_type_display }} — {{ tx.reference }}</h2>
+          <h2 style="margin:0">{% if tx.is_return %}مرتجع {% endif %}{{ tx.get_tx_type_display }} — {{ tx.reference }}</h2>
           <div class="muted">التاريخ: {{ tx.date }}</div>
+          {% if tx.is_return and tx.original_tx_id %}
+            <div class="muted">مرتجع عن: <a href="/reports/tx/{{ tx.original_tx_id }}/">{{ tx.original_tx.reference }}</a></div>
+          {% endif %}
         </div>
 
         <div class="row">
@@ -171,7 +174,7 @@
             <span class="tx-status-badge">الحالة: {{ tx.get_status_display }}</span>
           {% endif %}
 
-          {% if perms.transactions.change_transaction and tx.status == "POSTED" %}
+          {% if perms.transactions.change_transaction and can_cancel %}
             <form
               id="cancelTxForm"
               class="cancel-tx-form"
@@ -180,6 +183,18 @@
             >
               {% csrf_token %}
               <button class="btn danger" type="submit">إلغاء العملية</button>
+            </form>
+          {% endif %}
+
+          {% if perms.transactions.add_transaction and can_return %}
+            <form
+              id="returnTxForm"
+              class="cancel-tx-form"
+              data-return-url="/transactions/api/tx/{{ tx.id }}/return/"
+              method="post"
+            >
+              {% csrf_token %}
+              <button class="btn" type="submit">↩ مرتجع</button>
             </form>
           {% endif %}
 
@@ -192,12 +207,23 @@
         <div class="alert">
           هذه العملية ملغاة، ولن تدخل في التقارير أو حسابات المخزون. بقيت في السجل للمراجعة فقط.
         </div>
+      {% elif cancel_blocked_by_payments %}
+        <div class="alert">
+          على هذه العملية مبالغ مسجّلة من العميل، لذلك لا يمكن إلغاؤها. لتصحيحها استخدم «مرتجع»:
+          يعيد الرؤوس إلى المخزون ويُبقي المبلغ المدفوع ظاهرًا كمستحق للعميل.
+        </div>
+      {% endif %}
+
+      {% if refund_due %}
+        <div class="alert">
+          يستحق العميل استرداد {{ refund_due|floatformat:2 }} ر.س مما دفعه على العملية الأصلية.
+        </div>
       {% endif %}
 
       <table>
         <tr>
           <th>نوع العملية</th>
-          <td>{{ tx.get_tx_type_display }}</td>
+          <td>{% if tx.is_return %}مرتجع {% endif %}{{ tx.get_tx_type_display }}</td>
         </tr>
 
         <tr>
@@ -314,6 +340,56 @@
           if (btn) {
             btn.disabled = false;
             btn.textContent = "إلغاء العملية";
+          }
+        });
+      });
+    })();
+
+    (function(){
+      const form = document.getElementById("returnTxForm");
+      if (!form) return;
+
+      form.addEventListener("submit", function(e){
+        e.preventDefault();
+
+        const ok = confirm("هل تريد عمل مرتجع كامل لهذه العملية؟ ستعود الرؤوس إلى المخزون، وأي مبلغ دُفع يظهر كمستحق للعميل.");
+        if (!ok) return;
+
+        const tokenInput = form.querySelector("[name=csrfmiddlewaretoken]");
+        const btn = form.querySelector("button[type=submit]");
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "جارٍ عمل المرتجع...";
+        }
+
+        fetch(form.dataset.returnUrl, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "X-CSRFToken": tokenInput ? tokenInput.value : "",
+            "X-Requested-With": "XMLHttpRequest"
+          }
+        })
+        .then(async function(response){
+          let payload = {};
+          try {
+            payload = await response.json();
+          } catch (err) {}
+
+          if (!response.ok || !payload.ok) {
+            throw new Error(payload.error || "تعذر عمل المرتجع.");
+          }
+
+          if (payload.message) {
+            alert(payload.message);
+          }
+          window.location.href = payload.preview_url || window.location.href;
+        })
+        .catch(function(err){
+          alert(err.message || "تعذر عمل المرتجع.");
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "↩ مرتجع";
           }
         });
       });

@@ -723,6 +723,8 @@ def _add_payment_locked(*, farm, user, tx_id, amt, method, key):
 
         if tx.status != TransactionStatus.POSTED or tx.tx_type != TransactionType.SALE or tx.is_return:
             raise ServiceError("not_payable", "لا يمكن السداد إلا لعملية بيع مرحّلة.")
+        if tx.has_posted_return():
+            raise ServiceError("returned", "تم عمل مرتجع لهذه العملية، فلا يوجد عليها مبلغ آجل.")
         if tx.amount_due <= 0:
             raise ServiceError("nothing_due", "لا يوجد مبلغ آجل على هذه العملية.")
         if amt > tx.amount_due:
@@ -801,6 +803,34 @@ def _has_posted_return(tx: Transaction) -> bool:
     return tx.return_txs.filter(status=TransactionStatus.POSTED).exists()
 
 
+def reversal_options(tx: Transaction) -> dict:
+    """
+    ما يمكن عرضه للمستخدم على العملية: إلغاء أو مرتجع.
+    نفس قواعد cancel_transaction و create_return (عدا فحص الرصيد الذي يتم عند التنفيذ).
+    """
+    posted = tx.status == TransactionStatus.POSTED
+    returned = (not tx.is_return) and _has_posted_return(tx)
+    sale_with_payments = (
+        tx.tx_type == TransactionType.SALE and not tx.is_return and _has_payments(tx)
+    )
+    return {
+        "can_cancel": posted and not returned and not sale_with_payments,
+        "can_return": posted and not tx.is_return and not returned and tx.tx_type in RETURNABLE_TYPES,
+        "cancel_blocked_by_payments": posted and not returned and sale_with_payments,
+    }
+
+
+# المرتجع يعكس أثر المواشي على المخزون والذمة؛ لا معنى له للمصروف أو الإيراد أو التسوية
+RETURNABLE_TYPES = (TransactionType.SALE, TransactionType.PURCHASE)
+
+
+def posted_return_of(tx: Transaction) -> Transaction | None:
+    """المرتجع المرحّل لهذه العملية إن وُجد (المرتجع كامل، فهو واحد فقط)."""
+    if tx.is_return:
+        return None
+    return tx.return_txs.filter(status=TransactionStatus.POSTED).order_by("id").first()
+
+
 @stock_writer
 def cancel_transaction(*, farm, tx_id) -> Transaction:
     """يلغي عملية مرحّلة بعد قفل المنشأة والتأكد من أن الرصيد لن يصبح سالبًا."""
@@ -824,6 +854,11 @@ def cancel_transaction(*, farm, tx_id) -> Transaction:
 
         tx.status = TransactionStatus.CANCELED
         tx.save(update_fields=["status", "updated_at"])
+
+        if tx.is_return and tx.original_tx_id:
+            # إلغاء المرتجع يعيد ذمة البيع الأصلي (الإجمالي − المحصّل)
+            orig = Transaction.objects.select_for_update().get(pk=tx.original_tx_id)
+            orig.recalc_financials(save=True)
     return tx
 
 
@@ -838,6 +873,8 @@ def create_return(*, farm, user, tx_id) -> Transaction:
             raise ServiceError("not_posted", "لا يمكن عمل مرتجع إلا لعملية مرحّلة.")
         if orig.is_return:
             raise ServiceError("return_of_return", "لا يمكن عمل مرتجع لمرتجع. ألغِ المرتجع بدلًا من ذلك.")
+        if orig.tx_type not in RETURNABLE_TYPES:
+            raise ServiceError("not_returnable", "المرتجع متاح لعمليات البيع والشراء فقط. ألغِ هذه العملية بدلًا من ذلك.")
         if _has_posted_return(orig):
             raise ServiceError("already_returned", "تم عمل مرتجع لهذه العملية مسبقًا.")
 
@@ -885,7 +922,36 @@ def create_return(*, farm, user, tx_id) -> Transaction:
         ret.payment_mode = PaymentMode.PAID
         ret.due_date = None
         ret.save(update_fields=["total_amount", "amount_paid", "amount_due", "payment_mode", "due_date", "updated_at"])
+
+        # المرتجع يسوّي ذمة العميل على البيع الأصلي (إشعار دائن).
+        # السدادات المحصّلة لا تُحذف ولا تُعدّل، وتظهر كمبلغ مستحق للعميل (refund_due).
+        orig.recalc_financials(save=True)
     return ret
+
+
+def refund_due_for_return(ret: Transaction) -> Decimal:
+    """
+    المبلغ الذي دفعه العميل على البيع الأصلي ويستحق إرجاعه له بعد المرتجع.
+    للمشتريات وغير المرتجعات يرجع صفرًا.
+    """
+    if not ret.is_return or ret.tx_type != TransactionType.SALE or not ret.original_tx_id:
+        return Decimal("0.00")
+    paid = Payment.objects.filter(transaction_id=ret.original_tx_id).aggregate(s=Sum("amount"))["s"]
+    return Decimal(paid or 0).quantize(MONEY)
+
+
+def open_receivables(farm):
+    """
+    مبيعات آجلة مفتوحة: مرحّلة، ليست مرتجعًا، عليها متبقٍ، وليس لها مرتجع مرحّل.
+    استبعاد المرتجَع صراحةً يغطي البيانات القديمة التي لم تُصفَّر ذمتها عند الإرجاع.
+    """
+    return Transaction.objects.filter(
+        farm=farm,
+        tx_type=TransactionType.SALE,
+        status=TransactionStatus.POSTED,
+        is_return=False,
+        amount_due__gt=0,
+    ).exclude(return_txs__status=TransactionStatus.POSTED)
 
 
 def _check_credit_limit(farm, cp, new_due: Decimal) -> None:
@@ -893,14 +959,7 @@ def _check_credit_limit(farm, cp, new_due: Decimal) -> None:
     if limit is None:
         return
     outstanding = (
-        Transaction.objects.filter(
-            farm=farm,
-            tx_type=TransactionType.SALE,
-            status=TransactionStatus.POSTED,
-            is_return=False,
-            counterparty=cp,
-            amount_due__gt=0,
-        ).aggregate(s=Sum("amount_due"))["s"]
+        open_receivables(farm).filter(counterparty=cp).aggregate(s=Sum("amount_due"))["s"]
         or Decimal("0.00")
     )
     projected = Decimal(outstanding) + new_due
