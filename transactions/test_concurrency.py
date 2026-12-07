@@ -47,6 +47,10 @@ def run_concurrently(fn, args_list):
 
     def worker(i, args):
         try:
+            # مهلة على مستوى القاعدة: أي استعلام أو انتظار قفل عالق يُلغى بدل أن يبقى الخيط حيًا
+            with connections["default"].cursor() as cur:
+                cur.execute("SET statement_timeout = '60s'")
+                cur.execute("SET lock_timeout = '60s'")
             barrier.wait(timeout=30)
             results[i] = (True, fn(*args))
         except Exception as exc:  # noqa: BLE001 — نجمع كل الأخطاء للتحقق منها
@@ -54,7 +58,8 @@ def run_concurrently(fn, args_list):
         finally:
             connections.close_all()
 
-    threads = [threading.Thread(target=worker, args=(i, a)) for i, a in enumerate(args_list)]
+    # daemon: لو علق خيط رغم المهلة فلا يُبقي عملية الاختبار حية
+    threads = [threading.Thread(target=worker, args=(i, a), daemon=True) for i, a in enumerate(args_list)]
     for t in threads:
         t.start()
     for t in threads:
@@ -121,20 +126,17 @@ class PostgresConcurrencyTests(TransactionTestCase):
         self.assertEqual(self.stock(), 8)
 
     def test_concurrent_sales_and_purchases_keep_exact_stock(self):
-        self.buy(5)
+        # رصيد 8 يكفي كل عمليات البيع بأي ترتيب: يجب أن تنجح كل العمليات الثماني
+        self.buy(8)
         jobs = [("buy",)] * 4 + [("sell",)] * 4
 
         def job(kind):
             return self.buy(2) if kind == "buy" else self.sell(2)
 
         results = run_concurrently(job, jobs)
-        codes = service_codes(results)
-        bought = sum(1 for (ok, _), j in zip(results, jobs) if ok and j[0] == "buy")
-        sold = sum(1 for (ok, _), j in zip(results, jobs) if ok and j[0] == "sell")
-        self.assertEqual(bought, 4)
-        self.assertTrue(all(c == "insufficient stock" for c in codes), codes)
-        self.assertEqual(self.stock(), 5 + 2 * bought - 2 * sold)
-        self.assertGreaterEqual(self.stock(), 0)
+        self.assertEqual(service_codes(results), [])
+        self.assertTrue(all(ok for ok, _ in results))
+        self.assertEqual(self.stock(), 8 + 4 * 2 - 4 * 2)
 
     # ---------- السداد ----------
     def test_concurrent_payments_never_exceed_due(self):
@@ -171,6 +173,8 @@ class PostgresConcurrencyTests(TransactionTestCase):
     def test_return_racing_payments_stays_consistent(self):
         self.buy(10)
         tx, _ = self.sell(2, paid_amount="0", **CREDIT)
+        # سداد مؤكد يسبق المرتجع: يجب أن يبقى بعده ويظهر في مبلغ الاسترداد
+        first, _ = services.add_payment(farm=self.farm, user=self.user, tx_id=tx.id, amount="200")
         jobs = [("return",)] + [("pay",)] * (THREADS - 1)
 
         def job(kind):
@@ -181,15 +185,20 @@ class PostgresConcurrencyTests(TransactionTestCase):
         results = run_concurrently(job, jobs)
         codes = service_codes(results)
         self.assertTrue(results[0][0], results[0][1])  # المرتجع ينجح دائمًا
-        self.assertTrue(all(c in ("returned", "payment_exceeds_due", "nothing_due") for c in codes), codes)
+        self.assertTrue(all(c == "returned" for c in codes), codes)  # 200 × 8 = 1600 < 2000
 
+        accepted = [first] + [val[0] for (ok, val), j in zip(results, jobs) if ok and j[0] == "pay"]
+        expected_paid = sum(p.amount for p in accepted)
+        # كل سداد قبلته الخدمة ما زال محفوظًا، ولا سداد غيره
+        self.assertEqual(
+            set(Payment.objects.filter(transaction=tx).values_list("id", flat=True)),
+            {p.id for p in accepted},
+        )
         tx.refresh_from_db()
         ret = services.posted_return_of(tx)
-        paid = sum(p.amount for p in Payment.objects.filter(transaction=tx))
-        # الذمة صفر بعد المرتجع، وكل ما دُفع قبله يظهر مستحق الاسترداد
         self.assertEqual(tx.amount_due, Decimal("0.00"))
-        self.assertEqual(tx.amount_paid, paid)
-        self.assertEqual(services.refund_due_for_return(ret), paid)
+        self.assertEqual(tx.amount_paid, expected_paid)
+        self.assertEqual(services.refund_due_for_return(ret), expected_paid)
         self.assertEqual(self.stock(), 10)
 
     def test_concurrent_returns_create_one(self):
@@ -214,11 +223,18 @@ class PostgresConcurrencyTests(TransactionTestCase):
             return self.sell(1)
 
         results = run_concurrently(job, jobs)
-        service_codes(results)  # لا أخطاء خادم
-        self.assertGreaterEqual(self.stock(), 0)
+        codes = service_codes(results)
+        self.assertTrue(all(c == "insufficient stock" for c in codes), codes)
         sold = sum(1 for (ok, _), j in zip(results, jobs) if ok and j[0] == "sell")
         cancelled = results[0][0]
-        self.assertEqual(self.stock(), (0 if cancelled else 6) - sold)
+        if cancelled:
+            # الإلغاء سبق كل البيع: الرصيد صفر وكل البيع رُفض
+            self.assertEqual(sold, 0)
+            self.assertEqual(self.stock(), 0)
+        else:
+            # بيع سبق الإلغاء فرُفض الإلغاء: 6 رؤوس بيعت من 7 طلبات
+            self.assertEqual(sold, 6)
+            self.assertEqual(self.stock(), 0)
 
     # ---------- لقطة التقارير ----------
     def test_report_snapshot_uses_repeatable_read(self):
