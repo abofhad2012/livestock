@@ -4,6 +4,7 @@
 """
 
 import json
+import uuid
 from datetime import date, timedelta
 from decimal import Decimal
 from unittest import mock
@@ -1108,9 +1109,10 @@ class AdminPaymentAndLimitsReviewTests(_Base):
         self.buy(10)
         self.tx, _ = self.sell(2, paid_amount="0", **self.CREDIT)  # 2000 آجل
 
-    def admin_add(self, amount, tx=None):
+    def admin_add(self, amount, tx=None, key=None):
         return self.client.post("/admin/transactions/payment/add/", {
             "transaction": (tx or self.tx).id, "amount": amount, "method": "CASH",
+            "idempotency_key": key or uuid.uuid4().hex,
         })
 
     def test_admin_payment_goes_through_service(self):
@@ -1129,21 +1131,62 @@ class AdminPaymentAndLimitsReviewTests(_Base):
         self.assertContains(r, "المبلغ أكبر من المتبقي")
         self.assertEqual(self.tx.payments.count(), 0)
 
-    def test_admin_payment_on_returned_sale_is_rejected(self):
+    def admin_form(self, user, data):
+        from django.test import RequestFactory
+
+        from transactions.admin import PaymentAddForm
+
+        req = RequestFactory().post("/")
+        req.user = user
+        return PaymentAddForm(data=data, request=req)
+
+    def test_returned_sale_rejected_by_service_from_stale_form(self):
+        # نموذج عُرض قبل المرتجع: البيع كان في القائمة، ثم أُرجع وبقي عليه متبقٍ قديم
         services.create_return(farm=self.farm, user=self.user, tx_id=self.tx.id)
-        r = self.admin_add("100")
-        self.assertEqual(r.status_code, 200)
+        Transaction.objects.filter(pk=self.tx.pk).update(amount_due=Decimal("2000.00"))
+        form = self.admin_form(self.admin, {
+            "transaction": self.tx.id, "amount": "100", "method": "CASH", "idempotency_key": "k1"})
+        self.assertNotIn(self.tx, form.fields["transaction"].queryset)  # لا يُعرض في القائمة
+        form.fields["transaction"].queryset = Transaction.objects.all()  # محاكاة نموذج قديم
+        self.assertFalse(form.is_valid())
+        self.assertIn("مرتجع", str(form.errors))
         self.assertEqual(self.tx.payments.count(), 0)
+
+    def test_staff_cannot_pay_other_farm_sale(self):
+        User = get_user_model()
+        staff = User.objects.create_user(username="other_staff", password="pass12345", is_staff=True)
+        FarmMembership.objects.create(user=staff, farm=self.other_farm, role=UserRole.STAFF)
+        form = self.admin_form(staff, {
+            "transaction": self.tx.id, "amount": "100", "method": "CASH", "idempotency_key": "k2"})
+        self.assertNotIn(self.tx, form.fields["transaction"].queryset)
+        form.fields["transaction"].queryset = Transaction.objects.all()
+        self.assertFalse(form.is_valid())
+        self.assertIn("لا تملك صلاحية", str(form.errors))
+        self.assertEqual(self.tx.payments.count(), 0)
+
+    def test_admin_resubmit_same_form_does_not_duplicate(self):
+        self.assertEqual(self.admin_add("500", key="same-form").status_code, 302)
+        self.assertEqual(self.admin_add("500", key="same-form").status_code, 302)
+        self.tx.refresh_from_db()
+        self.assertEqual(self.tx.payments.count(), 1)
+        self.assertEqual(self.tx.amount_paid, Decimal("500.00"))
 
     def test_admin_existing_payment_is_readonly_and_undeletable(self):
         services.add_payment(farm=self.farm, user=self.user, tx_id=self.tx.id, amount="300")
         pay = self.tx.payments.get()
-        r = self.client.post(f"/admin/transactions/payment/{pay.id}/change/", {"amount": "1", "method": "CASH"})
-        self.assertIn(r.status_code, (200, 302))
+        url = f"/admin/transactions/payment/{pay.id}/change/"
+        html = self.client.get(url).content.decode("utf-8")
+        for field in ("amount", "transaction", "date", "method"):
+            self.assertNotIn(f'name="{field}"', html)  # لا حقل قابل للتعديل
+        # إرسال نموذج كامل بقيم جديدة لا يغيّر شيئًا
+        r = self.client.post(url, {
+            "transaction": self.tx.id, "amount": "1", "method": "TRANSFER",
+            "date": "2020-01-01", "notes": "x",
+        })
+        self.assertEqual(r.status_code, 302)
         pay.refresh_from_db()
         self.assertEqual(pay.amount, Decimal("300.00"))
-        r = self.client.get(f"/admin/transactions/payment/{pay.id}/delete/")
-        self.assertEqual(r.status_code, 403)
+        self.assertEqual(self.client.get(f"/admin/transactions/payment/{pay.id}/delete/").status_code, 403)
 
     def test_date_caps_are_inclusive(self):
         from reports.views import ANALYTICS_MAX_DAYS, cap_date_range
