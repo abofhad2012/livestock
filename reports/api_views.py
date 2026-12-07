@@ -1,6 +1,6 @@
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
-from django.db.models import Case, Count, DecimalField, F, Q, Sum, When
+from django.db.models import Case, DecimalField, F, Sum, When
 from django.utils import timezone
 
 from rest_framework import status
@@ -10,10 +10,8 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from accounts.models import FarmMembership, Profile
-from reports.views import report_snapshot
+from reports.views import SUMMARY_MAX_DAYS, cap_date_range, report_snapshot
 from transactions.models import (
-    LivestockClass,
-    LivestockKind,
     Transaction,
     TransactionLine,
     TransactionStatus,
@@ -193,6 +191,9 @@ def summary(request):
             {"ok": False, "error": "from date must be before or equal to to date"},
             status=status.HTTP_400_BAD_REQUEST,
         )
+
+    # نفس حد الملخص في الويب؛ الفترة الفعلية ترجع في period
+    date_from, date_to = cap_date_range(date_from, date_to, SUMMARY_MAX_DAYS)
 
     tx_qs = Transaction.objects.filter(
         farm=farm,

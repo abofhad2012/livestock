@@ -30,8 +30,16 @@ def _normalize_date_range(date_from: date, date_to: date):
     return date_from, date_to
 
 
-# أقصى مدى لتقرير الملخص وملف PDF: يمنع طلبات ثقيلة تحجز خيوط الخادم واتصالات القاعدة
+# أقصى مدى (أيام شاملة للطرفين): يمنع طلبات ثقيلة تحجز خيوط الخادم واتصالات القاعدة
 SUMMARY_MAX_DAYS = 366
+ANALYTICS_MAX_DAYS = 180
+
+
+def cap_date_range(date_from: date, date_to: date, max_days: int):
+    """يقص بداية الفترة حتى لا يتجاوز عدد أيامها (شاملًا اليومين) max_days."""
+    if (date_to - date_from).days + 1 > max_days:
+        date_from = date_to - timedelta(days=max_days - 1)
+    return date_from, date_to
 
 
 @contextmanager
@@ -233,8 +241,7 @@ def _build_breakdown(farm, date_from: date, date_to: date):
 
 def _build_summary_data(user, date_from: date, date_to: date):
     date_from, date_to = _normalize_date_range(date_from, date_to)
-    if (date_to - date_from).days > SUMMARY_MAX_DAYS:
-        date_from = date_to - timedelta(days=SUMMARY_MAX_DAYS)
+    date_from, date_to = cap_date_range(date_from, date_to, SUMMARY_MAX_DAYS)
 
     farm, qs = _tx_base_qs(user, date_from, date_to)
     qs = qs.order_by("-date", "-id")
@@ -355,6 +362,7 @@ def summary_pdf(request):
 
 @login_required
 @permission_required("transactions.view_transaction", raise_exception=True)
+@report_snapshot()
 def tx_preview(request, tx_id: int):
     tx = get_object_or_404(
         _transaction_qs_for_user(request.user)
@@ -378,6 +386,7 @@ def tx_preview(request, tx_id: int):
 
 @login_required
 @permission_required("transactions.view_transaction", raise_exception=True)
+@report_snapshot()
 def tx_pdf(request, tx_id: int):
     tx = get_object_or_404(
         _transaction_qs_for_user(request.user)
@@ -410,8 +419,7 @@ def analytics(request):
 
     date_from, date_to = _normalize_date_range(date_from, date_to)
 
-    if (date_to - date_from).days > 180:
-        date_from = date_to - timedelta(days=180)
+    date_from, date_to = cap_date_range(date_from, date_to, ANALYTICS_MAX_DAYS)
 
     farm, qs = _tx_base_qs(request.user, date_from, date_to)
 

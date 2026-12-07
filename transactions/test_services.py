@@ -4,7 +4,7 @@
 """
 
 import json
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from unittest import mock
 
@@ -1057,7 +1057,8 @@ class ReportConcurrencyReviewTests(_Base):
 
         today = timezone.localdate()
         data = _build_summary_data(self.user, today - timedelta(days=3000), today)
-        self.assertEqual((data["date_to"] - data["date_from"]).days, SUMMARY_MAX_DAYS)
+        # الحد شامل للطرفين: 366 يومًا بالضبط
+        self.assertEqual((data["date_to"] - data["date_from"]).days + 1, SUMMARY_MAX_DAYS)
 
     def test_snapshot_sets_repeatable_read_on_postgresql(self):
         from contextlib import nullcontext
@@ -1093,3 +1094,92 @@ class ReportConcurrencyReviewTests(_Base):
         token, _ = Token.objects.get_or_create(user=self.user)
         r = self.client.get("/api/reports/summary/", HTTP_AUTHORIZATION=f"Token {token.key}")
         self.assertEqual(r.status_code, 200)
+
+
+class AdminPaymentAndLimitsReviewTests(_Base):
+    """مراجعة PR #5: سداد لوحة الإدارة عبر الخدمة، حدود شاملة للتواريخ، لقطة لصفحات الفاتورة."""
+
+    CREDIT = dict(payment_mode=PaymentMode.CREDIT, customer_name="محمد", customer_phone="0551234567")
+
+    def setUp(self):
+        User = get_user_model()
+        self.admin = User.objects.create_superuser(username="boss", password="pass12345", email="b@example.com")
+        self.client.force_login(self.admin)
+        self.buy(10)
+        self.tx, _ = self.sell(2, paid_amount="0", **self.CREDIT)  # 2000 آجل
+
+    def admin_add(self, amount, tx=None):
+        return self.client.post("/admin/transactions/payment/add/", {
+            "transaction": (tx or self.tx).id, "amount": amount, "method": "CASH",
+        })
+
+    def test_admin_payment_goes_through_service(self):
+        r = self.admin_add("500")
+        self.assertEqual(r.status_code, 302, r.content.decode("utf-8")[:2000])
+        self.tx.refresh_from_db()
+        self.assertEqual(self.tx.amount_paid, Decimal("500.00"))
+        self.assertEqual(self.tx.amount_due, Decimal("1500.00"))
+        pay = self.tx.payments.get()
+        self.assertEqual(pay.created_by, self.admin)
+        self.assertEqual(pay.farm, self.farm)
+
+    def test_admin_payment_above_due_is_rejected(self):
+        r = self.admin_add("2500")
+        self.assertEqual(r.status_code, 200)
+        self.assertContains(r, "المبلغ أكبر من المتبقي")
+        self.assertEqual(self.tx.payments.count(), 0)
+
+    def test_admin_payment_on_returned_sale_is_rejected(self):
+        services.create_return(farm=self.farm, user=self.user, tx_id=self.tx.id)
+        r = self.admin_add("100")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.tx.payments.count(), 0)
+
+    def test_admin_existing_payment_is_readonly_and_undeletable(self):
+        services.add_payment(farm=self.farm, user=self.user, tx_id=self.tx.id, amount="300")
+        pay = self.tx.payments.get()
+        r = self.client.post(f"/admin/transactions/payment/{pay.id}/change/", {"amount": "1", "method": "CASH"})
+        self.assertIn(r.status_code, (200, 302))
+        pay.refresh_from_db()
+        self.assertEqual(pay.amount, Decimal("300.00"))
+        r = self.client.get(f"/admin/transactions/payment/{pay.id}/delete/")
+        self.assertEqual(r.status_code, 403)
+
+    def test_date_caps_are_inclusive(self):
+        from reports.views import ANALYTICS_MAX_DAYS, cap_date_range
+
+        today = timezone.localdate()
+        f, t = cap_date_range(today - timedelta(days=ANALYTICS_MAX_DAYS), today, ANALYTICS_MAX_DAYS)
+        self.assertEqual((t - f).days + 1, ANALYTICS_MAX_DAYS)
+        # فترة ضمن الحد لا تتغير
+        f2, _ = cap_date_range(today - timedelta(days=10), today, ANALYTICS_MAX_DAYS)
+        self.assertEqual(f2, today - timedelta(days=10))
+
+    def test_api_summary_is_capped(self):
+        from rest_framework.authtoken.models import Token
+
+        from reports.views import SUMMARY_MAX_DAYS
+
+        token, _ = Token.objects.get_or_create(user=self.user)
+        today = timezone.localdate()
+        r = self.client.get(
+            f"/api/reports/summary/?from={today - timedelta(days=3000)}&to={today}",
+            HTTP_AUTHORIZATION=f"Token {token.key}",
+        )
+        self.assertEqual(r.status_code, 200, r.content)
+        period = r.json()["period"]
+        days = (date.fromisoformat(period["to"]) - date.fromisoformat(period["from"])).days + 1
+        self.assertEqual(days, SUMMARY_MAX_DAYS)
+
+    def test_invoice_views_use_snapshot(self):
+        from reports import views as report_views
+
+        self.user.user_permissions.add(*Permission.objects.filter(codename="view_transaction"))
+        self.client.force_login(self.user)
+        for url in (f"/reports/tx/{self.tx.id}/", f"/reports/tx/{self.tx.id}/pdf/"):
+            fake = mock.MagicMock()
+            in_atomic = mock.PropertyMock(return_value=True)
+            type(fake).in_atomic_block = in_atomic
+            with mock.patch.object(report_views, "connection", fake):
+                self.assertEqual(self.client.get(url).status_code, 200, url)
+            in_atomic.assert_called()  # report_snapshot دخل في الطلب
