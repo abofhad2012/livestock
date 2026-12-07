@@ -1,8 +1,20 @@
+import uuid
+
+from django import forms
 from django.contrib import admin, messages
-from django.utils.html import format_html
+
+from accounts.models import FarmMembership, UserRole
 
 from . import services
-from .models import Counterparty, Payment, Transaction, TransactionLine, TransactionStatus
+from .models import (
+    Counterparty,
+    Payment,
+    PaymentMethod,
+    Transaction,
+    TransactionLine,
+    TransactionStatus,
+    TransactionType,
+)
 
 
 @admin.register(Transaction)
@@ -58,8 +70,120 @@ class CounterpartyAdmin(admin.ModelAdmin):
     list_filter = ("party_type",)
 
 
+def _admin_payment_farm_ids(user):
+    """المنشآت التي يحق للمستخدم تسجيل سداد عليها من لوحة الإدارة (None = كلها للمشرف العام)."""
+    if user is None or not user.is_authenticated:
+        return []
+    if user.is_superuser:
+        return None
+    return list(
+        FarmMembership.objects.filter(
+            user=user,
+            is_active=True,
+            farm__is_active=True,
+            role__in=[UserRole.OWNER, UserRole.ADMIN, UserRole.STAFF],
+        ).values_list("farm_id", flat=True)
+    )
+
+
+class PaymentAddForm(forms.ModelForm):
+    """
+    إضافة سداد من لوحة الإدارة تمر عبر services.add_payment:
+    نفس القفل وفحوص المتبقي والمرتجع التي يمر بها الويب والتطبيق.
+    """
+
+    # مفتاح ثابت لكل نموذج معروض: إعادة إرسال نفس النموذج ترجع السداد نفسه ولا تكرره
+    idempotency_key = forms.CharField(widget=forms.HiddenInput, max_length=64)
+
+    class Meta:
+        model = Payment
+        fields = ("transaction", "amount", "method")
+
+    def __init__(self, *args, request=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.request = request
+        self.created_payment = None
+        self.allowed_farm_ids = _admin_payment_farm_ids(getattr(request, "user", None))
+        qs = (
+            Transaction.objects.filter(
+                tx_type=TransactionType.SALE,
+                is_return=False,
+                status=TransactionStatus.POSTED,
+                amount_due__gt=0,
+            )
+            # مثل open_receivables: البيع المُرجع لا يُعرض حتى لو بقي عليه متبقٍ قديم
+            .exclude(return_txs__status=TransactionStatus.POSTED)
+            .order_by("-date", "-id")
+        )
+        if self.allowed_farm_ids is not None:
+            qs = qs.filter(farm_id__in=self.allowed_farm_ids)
+        self.fields["transaction"].queryset = qs
+        self.fields["method"].initial = PaymentMethod.CASH
+        self.fields["idempotency_key"].initial = uuid.uuid4().hex
+
+    def clean(self):
+        cleaned = super().clean()
+        tx = cleaned.get("transaction")
+        amount = cleaned.get("amount")
+        if self.errors or tx is None or amount is None:
+            return cleaned
+        if self.allowed_farm_ids is not None and tx.farm_id not in self.allowed_farm_ids:
+            raise forms.ValidationError("لا تملك صلاحية تسجيل سداد على عمليات هذه المنشأة.")
+        try:
+            # لوحة الإدارة تنفّذ النموذج داخل معاملة، فالسداد يُحفظ أو يُلغى معها
+            self.created_payment, _ = services.add_payment(
+                farm=tx.farm,
+                user=getattr(self.request, "user", None),
+                tx_id=tx.id,
+                amount=amount,
+                method=cleaned.get("method") or PaymentMethod.CASH,
+                idempotency_key=cleaned.get("idempotency_key"),
+            )
+        except services.ServiceError as err:
+            raise forms.ValidationError(err.message) from None
+        return cleaned
+
+
 @admin.register(Payment)
 class PaymentAdmin(admin.ModelAdmin):
     list_display = ("date", "amount", "method", "transaction", "counterparty")
     list_filter = ("method", "date")
     search_fields = ("transaction__reference", "counterparty__name", "counterparty__phone")
+
+    def get_form(self, request, obj=None, **kwargs):
+        if obj is not None:
+            return super().get_form(request, obj, **kwargs)
+        base = PaymentAddForm
+
+        class RequestPaymentAddForm(base):
+            def __init__(self, *args, **kw):
+                super().__init__(*args, request=request, **kw)
+
+        kwargs["form"] = RequestPaymentAddForm
+        kwargs["fields"] = (*PaymentAddForm.Meta.fields, "idempotency_key")
+        return super().get_form(request, obj, **kwargs)
+
+    def get_readonly_fields(self, request, obj=None):
+        # السداد المسجّل لا يُعدّل: التصحيح يكون بمرتجع أو إلغاء عبر الخدمة
+        if obj is not None:
+            return [f.name for f in self.model._meta.fields]
+        return []
+
+    def save_form(self, request, form, change):
+        if not change and getattr(form, "created_payment", None) is not None:
+            return form.created_payment
+        return super().save_form(request, form, change)
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            return  # حُفظ بالفعل عبر الخدمة في clean()
+        super().save_model(request, obj, form, change)
+
+    def save_related(self, request, form, formsets, change):
+        if not change:
+            return  # لا علاقات متعددة في السداد، والنموذج لم يُحفظ بالطريقة العادية
+        super().save_related(request, form, formsets, change)
+
+    def has_delete_permission(self, request, obj=None):
+        # لا حذف للسدادات من لوحة التحكم (يغيّر الأرصدة بدون أثر)
+        return False
