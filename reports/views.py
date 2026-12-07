@@ -1,7 +1,9 @@
+from contextlib import contextmanager
 from datetime import date, timedelta
 from decimal import Decimal
 
 from django.contrib.auth.decorators import login_required, permission_required
+from django.db import connection, transaction
 from django.db.models import Case, DecimalField, F, Q, Sum, When
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, render
@@ -26,6 +28,27 @@ def _normalize_date_range(date_from: date, date_to: date):
     if date_from > date_to:
         return date_to, date_from
     return date_from, date_to
+
+
+# أقصى مدى لتقرير الملخص وملف PDF: يمنع طلبات ثقيلة تحجز خيوط الخادم واتصالات القاعدة
+SUMMARY_MAX_DAYS = 366
+
+
+@contextmanager
+def report_snapshot():
+    """
+    يقرأ كل أجزاء التقرير من لقطة واحدة للقاعدة حتى لا تختلط أرقام قبل عملية وبعدها.
+    على PostgreSQL: معاملة REPEATABLE READ للقراءة فقط. على SQLite المعاملة الواحدة تكفي.
+    داخل معاملة قائمة (مثل الاختبارات) لا نغيّر مستوى العزل.
+    """
+    if connection.in_atomic_block:
+        yield
+        return
+    with transaction.atomic():
+        if connection.vendor == "postgresql":
+            with connection.cursor() as cursor:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        yield
 
 
 def _get_farm_for_user(user):
@@ -210,6 +233,8 @@ def _build_breakdown(farm, date_from: date, date_to: date):
 
 def _build_summary_data(user, date_from: date, date_to: date):
     date_from, date_to = _normalize_date_range(date_from, date_to)
+    if (date_to - date_from).days > SUMMARY_MAX_DAYS:
+        date_from = date_to - timedelta(days=SUMMARY_MAX_DAYS)
 
     farm, qs = _tx_base_qs(user, date_from, date_to)
     qs = qs.order_by("-date", "-id")
@@ -268,6 +293,7 @@ def _build_recent_transactions(qs, limit: int = 15):
 
 @login_required
 @permission_required("transactions.view_transaction", raise_exception=True)
+@report_snapshot()
 def summary(request):
     today = timezone.localdate()
     date_from = _parse_date(request.GET.get("from") or str(today), today)
@@ -294,6 +320,7 @@ def summary(request):
 
 @login_required
 @permission_required("transactions.view_transaction", raise_exception=True)
+@report_snapshot()
 def summary_pdf(request):
     today = timezone.localdate()
     date_from = _parse_date(request.GET.get("from") or str(today), today)
@@ -370,6 +397,7 @@ def tx_pdf(request, tx_id: int):
 
 @login_required
 @permission_required("transactions.view_transaction", raise_exception=True)
+@report_snapshot()
 def analytics(request):
     today = timezone.localdate()
 

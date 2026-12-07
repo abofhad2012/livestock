@@ -10,6 +10,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from accounts.models import FarmMembership, Profile
+from reports.views import report_snapshot
 from transactions.models import (
     LivestockClass,
     LivestockKind,
@@ -159,6 +160,7 @@ def _recent_transactions_payload(farm, date_from, date_to, limit=10):
 @api_view(["GET"])
 @authentication_classes([TokenAuthentication])
 @permission_classes([IsAuthenticated])
+@report_snapshot()
 def summary(request):
     if not request.user.has_perm("transactions.view_transaction"):
         return Response(
