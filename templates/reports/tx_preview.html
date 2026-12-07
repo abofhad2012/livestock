@@ -156,8 +156,11 @@
 
       <div class="row" style="justify-content:space-between;align-items:center">
         <div>
-          <h2 style="margin:0">{{ tx.get_tx_type_display }} — {{ tx.reference }}</h2>
+          <h2 style="margin:0">{% if tx.is_return %}مرتجع {% endif %}{{ tx.get_tx_type_display }} — {{ tx.reference }}</h2>
           <div class="muted">التاريخ: {{ tx.date }}</div>
+          {% if tx.is_return and tx.original_tx_id %}
+            <div class="muted">مرتجع عن: <a href="/reports/tx/{{ tx.original_tx_id }}/">{{ tx.original_tx.reference }}</a></div>
+          {% endif %}
         </div>
 
         <div class="row">
@@ -211,10 +214,16 @@
         </div>
       {% endif %}
 
+      {% if refund_due %}
+        <div class="alert">
+          يستحق العميل استرداد {{ refund_due|floatformat:2 }} ر.س مما دفعه على العملية الأصلية.
+        </div>
+      {% endif %}
+
       <table>
         <tr>
           <th>نوع العملية</th>
-          <td>{{ tx.get_tx_type_display }}</td>
+          <td>{% if tx.is_return %}مرتجع {% endif %}{{ tx.get_tx_type_display }}</td>
         </tr>
 
         <tr>
@@ -371,6 +380,9 @@
             throw new Error(payload.error || "تعذر عمل المرتجع.");
           }
 
+          if (payload.message) {
+            alert(payload.message);
+          }
           window.location.href = payload.preview_url || window.location.href;
         })
         .catch(function(err){

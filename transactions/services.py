@@ -815,9 +815,20 @@ def reversal_options(tx: Transaction) -> dict:
     )
     return {
         "can_cancel": posted and not returned and not sale_with_payments,
-        "can_return": posted and not tx.is_return and not returned,
+        "can_return": posted and not tx.is_return and not returned and tx.tx_type in RETURNABLE_TYPES,
         "cancel_blocked_by_payments": posted and not returned and sale_with_payments,
     }
+
+
+# المرتجع يعكس أثر المواشي على المخزون والذمة؛ لا معنى له للمصروف أو الإيراد أو التسوية
+RETURNABLE_TYPES = (TransactionType.SALE, TransactionType.PURCHASE)
+
+
+def posted_return_of(tx: Transaction) -> Transaction | None:
+    """المرتجع المرحّل لهذه العملية إن وُجد (المرتجع كامل، فهو واحد فقط)."""
+    if tx.is_return:
+        return None
+    return tx.return_txs.filter(status=TransactionStatus.POSTED).order_by("id").first()
 
 
 @stock_writer
@@ -862,6 +873,8 @@ def create_return(*, farm, user, tx_id) -> Transaction:
             raise ServiceError("not_posted", "لا يمكن عمل مرتجع إلا لعملية مرحّلة.")
         if orig.is_return:
             raise ServiceError("return_of_return", "لا يمكن عمل مرتجع لمرتجع. ألغِ المرتجع بدلًا من ذلك.")
+        if orig.tx_type not in RETURNABLE_TYPES:
+            raise ServiceError("not_returnable", "المرتجع متاح لعمليات البيع والشراء فقط. ألغِ هذه العملية بدلًا من ذلك.")
         if _has_posted_return(orig):
             raise ServiceError("already_returned", "تم عمل مرتجع لهذه العملية مسبقًا.")
 

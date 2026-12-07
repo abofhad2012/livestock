@@ -2,6 +2,7 @@
 from decimal import Decimal
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import Q, Sum
 from django.utils import timezone
@@ -286,10 +287,27 @@ class Payment(models.Model):
     def __str__(self) -> str:
         return f"{self.amount} @ {self.date} (Tx {self.transaction_id})"
 
+    RETURNED_SALE_ERROR = "تم عمل مرتجع لهذه العملية، فلا يمكن تسجيل سداد عليها."
+
+    def _is_new_payment_on_returned_sale(self) -> bool:
+        if self.pk or not self.transaction_id:
+            return False
+        tx = self.transaction
+        return tx.tx_type == TransactionType.SALE and tx.has_posted_return()
+
+    def clean(self):
+        # لوحة الإدارة: رسالة واضحة في النموذج بدل خطأ خادم
+        super().clean()
+        if self._is_new_payment_on_returned_sale():
+            raise ValidationError(self.RETURNED_SALE_ERROR)
+
     def save(self, *args, **kwargs):
         # نموذج لوحة الإدارة يرسل "" للمفتاح الفارغ؛ نخزنه NULL حتى لا يتعارض مع القيد الفريد
         if not (self.idempotency_key or "").strip():
             self.idempotency_key = None
+        # آخر خط دفاع لأي كاتب مباشر (الإدارة، سكربتات): لا سداد على بيع مُرجع
+        if self._is_new_payment_on_returned_sale():
+            raise ValidationError(self.RETURNED_SALE_ERROR)
         if self.transaction_id:
             self.farm = self.transaction.farm
             if self.counterparty_id is None:

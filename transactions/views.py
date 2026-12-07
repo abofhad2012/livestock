@@ -724,17 +724,29 @@ def api_tx_return(request, tx_id: int):
     farm = _get_farm_for_user(request.user)
     if not farm:
         return JsonResponse({"ok": False, "error": "لا توجد منشأة (Farm)."}, status=400)
+    idempotent = False
     try:
         ret = services.create_return(farm=farm, user=request.user, tx_id=tx_id)
     except services.ServiceError as err:
-        return _service_error_response(err)
-    refund_due = services.refund_due_for_return(ret)
+        if err.code != "already_returned":
+            return _service_error_response(err)
+        # إعادة الطلب بعد نجاحه (مثلًا انقطاع الرد): نرجع المرتجع الموجود بدل الخطأ
+        orig = Transaction.objects.filter(id=tx_id, farm=farm).first()
+        ret = services.posted_return_of(orig) if orig else None
+        if not ret:
+            return _service_error_response(err)
+        idempotent = True
+
     body = {
         "ok": True,
         "tx_id": ret.id,
         "preview_url": f"/reports/tx/{ret.id}/",
-        "refund_due": str(refund_due),
+        "idempotent": idempotent,
     }
-    if refund_due > 0:
-        body["message"] = f"تم المرتجع. يستحق العميل استرداد {_fmt_money(refund_due, places=2)} ر.س مما دفعه."
+    # المبلغ المدفوع على البيع الأصلي يظهر فقط لمن يملك صلاحية عرض العمليات
+    if request.user.has_perm("transactions.view_transaction"):
+        refund_due = services.refund_due_for_return(ret)
+        body["refund_due"] = str(refund_due)
+        if refund_due > 0:
+            body["message"] = f"تم المرتجع. يستحق العميل استرداد {_fmt_money(refund_due, places=2)} ر.س مما دفعه."
     return JsonResponse(body)
