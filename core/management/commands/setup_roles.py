@@ -2,8 +2,6 @@ from django.contrib.auth.models import Group, Permission
 from django.contrib.contenttypes.models import ContentType
 from django.core.management.base import BaseCommand
 
-from accounts.roles import ensure_accountant_group
-
 
 class Command(BaseCommand):
     help = "Create default roles/groups for livestock project."
@@ -30,7 +28,4 @@ class Command(BaseCommand):
         add_perms(reports_viewer, "transactions", "counterparty", ["view_counterparty"])
         add_perms(reports_viewer, "transactions", "payment", ["view_payment"])
 
-        # محاسب: عرض العمليات والتقارير وتسجيل السداد، بلا بيع أو شراء أو إلغاء أو مرتجع
-        ensure_accountant_group()
-
-        self.stdout.write(self.style.SUCCESS("✅ Groups updated: مشغل, مشاهدة التقارير, محاسب"))
+        self.stdout.write(self.style.SUCCESS("✅ Groups updated: مشغل, مشاهدة التقارير"))

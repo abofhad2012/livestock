@@ -1,37 +1,27 @@
 """
-ربط دور العضوية في المنشأة بمجموعات صلاحيات Django.
+أدوار العضوية وأثرها على الصلاحيات.
 
-الصلاحيات في المشروع مبنية على مجموعات Django (يُتحقق منها في الـ views بـ has_perm).
-دور «محاسب» يرى العمليات والتقارير والذمم ويسجّل السدادات،
-لكنه لا يُنشئ بيعًا أو شراءً ولا يلغي ولا يعمل مرتجعًا (هذه تغيّر المخزون).
+الصلاحيات تُحسب في كل طلب من دور المستخدم في **منشأته الحالية** (نفس منشأة
+_get_farm_for_user في الـ views)، عبر accounts.backends.RoleAwareModelBackend.
+لا مزامنة لمجموعات Django: تغيير الدور أو حذف العضوية أو تعطيل المنشأة
+يظهر أثره فورًا في الطلب التالي، ولا تبقى صلاحيات قديمة.
+
+دور «محاسب» يرى العمليات والتقارير والذمم ويسجّل السداد فقط،
+ولا يُنشئ بيعًا أو شراءً ولا يلغي ولا يعمل مرتجعًا (هذه تغيّر المخزون).
 """
 
 from django.contrib.auth.models import Group, Permission
-from django.db.models import Q
 
 from .models import FarmMembership, Profile, UserRole
 
-ACCOUNTANT_GROUP = "محاسب"
-# مجموعات تمنح صلاحيات الكتابة على العمليات؛ تُزال عند التحول إلى محاسب
-OPERATOR_GROUPS = ("Operators", "مشغل")
-WRITE_ROLES = (UserRole.OWNER, UserRole.ADMIN, UserRole.STAFF)
-
-ACCOUNTANT_PERMS = (
-    ("transaction", "view_transaction"),
-    ("transactionline", "view_transactionline"),
-    ("counterparty", "view_counterparty"),
-    ("payment", "view_payment"),
-    ("payment", "add_payment"),
-)
-
-
-def ensure_accountant_group() -> Group:
-    group, _ = Group.objects.get_or_create(name=ACCOUNTANT_GROUP)
-    query = Q()
-    for model, codename in ACCOUNTANT_PERMS:
-        query |= Q(content_type__app_label="transactions", content_type__model=model, codename=codename)
-    group.permissions.set(Permission.objects.filter(query))
-    return group
+# صلاحيات المحاسب بالضبط (تحل محل أي صلاحيات أخرى: مجموعات أو مباشرة)
+ACCOUNTANT_PERMS = frozenset({
+    "transactions.view_transaction",
+    "transactions.view_transactionline",
+    "transactions.view_counterparty",
+    "transactions.view_payment",
+    "transactions.add_payment",
+})
 
 
 def ensure_operators_group() -> Group:
@@ -42,32 +32,52 @@ def ensure_operators_group() -> Group:
     return group
 
 
-def _active_roles(user) -> set[str]:
-    roles = set(
-        FarmMembership.objects.filter(user=user, is_active=True, farm__is_active=True).values_list("role", flat=True)
+def current_farm_and_role(user):
+    """
+    المنشأة الحالية للمستخدم ودوره فيها، بنفس ترتيب _get_farm_for_user:
+    منشأة الملف الشخصي النشط إن كانت نشطة، وإلا أول عضوية نشطة.
+    الدور: عضوية المستخدم في تلك المنشأة إن وُجدت، وإلا دور الملف الشخصي.
+    """
+    if user is None or not user.is_authenticated:
+        return None, None
+
+    profile = (
+        Profile.objects.select_related("farm")
+        .filter(user=user, is_active=True, farm__isnull=False, farm__is_active=True)
+        .first()
     )
-    roles |= set(Profile.objects.filter(user=user, is_active=True).values_list("role", flat=True))
-    return roles
+    if profile:
+        membership = FarmMembership.objects.filter(user=user, farm=profile.farm, is_active=True).first()
+        return profile.farm, (membership.role if membership else profile.role)
+
+    membership = (
+        FarmMembership.objects.select_related("farm")
+        .filter(user=user, is_active=True, farm__is_active=True)
+        .order_by("id")
+        .first()
+    )
+    if membership:
+        return membership.farm, membership.role
+    return None, None
 
 
-def sync_user_role_groups(user) -> None:
+def is_accountant(user) -> bool:
+    return current_farm_and_role(user)[1] == UserRole.ACCOUNTANT
+
+
+def user_farm_ids(user, roles=None):
     """
-    يطابق مجموعات المستخدم مع دوره:
-    - محاسب في أي منشأة نشطة: مجموعة «محاسب» فقط من مجموعات العمليات (تُزال مجموعات المشغل).
-    - خرج من دور المحاسب إلى مالك/مدير/موظف: تُزال «محاسب» وتعود مجموعة المشغل.
-    المشرف العام (superuser) لا يتأثر لأن صلاحياته لا تأتي من المجموعات.
+    منشآت المستخدم النشطة (عضويات + الملف الشخصي)، مع تصفية اختيارية بالدور.
+    None = كل المنشآت (للمشرف العام).
     """
-    if user is None or user.pk is None:
-        return
-    roles = _active_roles(user)
-    in_accountant = user.groups.filter(name=ACCOUNTANT_GROUP).exists()
-
-    if UserRole.ACCOUNTANT in roles:
-        user.groups.remove(*Group.objects.filter(name__in=OPERATOR_GROUPS))
-        user.groups.add(ensure_accountant_group())
-        return
-
-    if in_accountant:
-        user.groups.remove(*Group.objects.filter(name=ACCOUNTANT_GROUP))
-        if roles & set(WRITE_ROLES):
-            user.groups.add(ensure_operators_group())
+    if user is None or not user.is_authenticated:
+        return []
+    if user.is_superuser:
+        return None
+    memberships = FarmMembership.objects.filter(user=user, is_active=True, farm__is_active=True)
+    profiles = Profile.objects.filter(user=user, is_active=True, farm__isnull=False, farm__is_active=True)
+    if roles is not None:
+        memberships = memberships.filter(role__in=roles)
+        profiles = profiles.filter(role__in=roles)
+    ids = set(memberships.values_list("farm_id", flat=True)) | set(profiles.values_list("farm_id", flat=True))
+    return sorted(ids)

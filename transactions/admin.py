@@ -3,7 +3,8 @@ import uuid
 from django import forms
 from django.contrib import admin, messages
 
-from accounts.models import FarmMembership, UserRole
+from accounts.models import UserRole
+from accounts.roles import user_farm_ids
 
 from . import services
 from .models import (
@@ -17,8 +18,21 @@ from .models import (
 )
 
 
+class FarmScopedAdmin(admin.ModelAdmin):
+    """كل مستخدم غير المشرف العام يرى في لوحة الإدارة سجلات منشآته فقط."""
+
+    farm_lookup = "farm_id"
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        ids = user_farm_ids(request.user)
+        if ids is None:
+            return qs
+        return qs.filter(**{f"{self.farm_lookup}__in": ids})
+
+
 @admin.register(Transaction)
-class TransactionAdmin(admin.ModelAdmin):
+class TransactionAdmin(FarmScopedAdmin):
     list_display = ("reference", "tx_type", "date", "total_amount", "payment_mode", "amount_due", "status", "is_return")
     list_filter = ("tx_type", "status", "payment_mode", "is_return")
     search_fields = ("reference", "customer_name", "customer_phone")
@@ -26,7 +40,8 @@ class TransactionAdmin(admin.ModelAdmin):
 
     actions = ["cancel_selected"]
 
-    @admin.action(description="إلغاء المعاملات المحددة (بدل التعديل)")
+    # الإلغاء يغيّر المخزون: يحتاج صلاحية التعديل (المحاسب لا يملكها فلا يرى الإجراء)
+    @admin.action(description="إلغاء المعاملات المحددة (بدل التعديل)", permissions=["change"])
     def cancel_selected(self, request, queryset):
         # كل إلغاء يمر عبر الخدمة: قفل المنشأة + منع الرصيد السالب
         done = 0
@@ -51,7 +66,8 @@ class TransactionAdmin(admin.ModelAdmin):
 
 
 @admin.register(TransactionLine)
-class TransactionLineAdmin(admin.ModelAdmin):
+class TransactionLineAdmin(FarmScopedAdmin):
+    farm_lookup = "transaction__farm_id"
     list_display = ("transaction", "livestock_kind", "livestock_class", "quantity", "unit_price", "amount")
     list_filter = ("livestock_kind", "livestock_class")
     readonly_fields = [f.name for f in TransactionLine._meta.fields]
@@ -64,26 +80,15 @@ class TransactionLineAdmin(admin.ModelAdmin):
 
 
 @admin.register(Counterparty)
-class CounterpartyAdmin(admin.ModelAdmin):
+class CounterpartyAdmin(FarmScopedAdmin):
     list_display = ("name", "party_type", "phone", "farm")
     search_fields = ("name", "phone")
     list_filter = ("party_type",)
 
 
 def _admin_payment_farm_ids(user):
-    """المنشآت التي يحق للمستخدم تسجيل سداد عليها من لوحة الإدارة (None = كلها للمشرف العام)."""
-    if user is None or not user.is_authenticated:
-        return []
-    if user.is_superuser:
-        return None
-    return list(
-        FarmMembership.objects.filter(
-            user=user,
-            is_active=True,
-            farm__is_active=True,
-            role__in=[UserRole.OWNER, UserRole.ADMIN, UserRole.STAFF, UserRole.ACCOUNTANT],
-        ).values_list("farm_id", flat=True)
-    )
+    """المنشآت التي يحق للمستخدم تسجيل سداد عليها (عضويات وملف شخصي)؛ None = كلها للمشرف العام."""
+    return user_farm_ids(user, roles=[UserRole.OWNER, UserRole.ADMIN, UserRole.STAFF, UserRole.ACCOUNTANT])
 
 
 class PaymentAddForm(forms.ModelForm):
@@ -145,7 +150,7 @@ class PaymentAddForm(forms.ModelForm):
 
 
 @admin.register(Payment)
-class PaymentAdmin(admin.ModelAdmin):
+class PaymentAdmin(FarmScopedAdmin):
     list_display = ("date", "amount", "method", "transaction", "counterparty")
     list_filter = ("method", "date")
     search_fields = ("transaction__reference", "counterparty__name", "counterparty__phone")
