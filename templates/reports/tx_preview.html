@@ -171,7 +171,7 @@
             <span class="tx-status-badge">الحالة: {{ tx.get_status_display }}</span>
           {% endif %}
 
-          {% if perms.transactions.change_transaction and tx.status == "POSTED" %}
+          {% if perms.transactions.change_transaction and can_cancel %}
             <form
               id="cancelTxForm"
               class="cancel-tx-form"
@@ -183,6 +183,18 @@
             </form>
           {% endif %}
 
+          {% if perms.transactions.add_transaction and can_return %}
+            <form
+              id="returnTxForm"
+              class="cancel-tx-form"
+              data-return-url="/transactions/api/tx/{{ tx.id }}/return/"
+              method="post"
+            >
+              {% csrf_token %}
+              <button class="btn" type="submit">↩ مرتجع</button>
+            </form>
+          {% endif %}
+
           <a class="btn" href="/reports/summary/">📊 التقارير</a>
           <a class="btn" href="/">⬅ الرئيسية</a>
         </div>
@@ -191,6 +203,11 @@
       {% if tx.status == "CANCELED" %}
         <div class="alert">
           هذه العملية ملغاة، ولن تدخل في التقارير أو حسابات المخزون. بقيت في السجل للمراجعة فقط.
+        </div>
+      {% elif cancel_blocked_by_payments %}
+        <div class="alert">
+          على هذه العملية مبالغ مسجّلة من العميل، لذلك لا يمكن إلغاؤها. لتصحيحها استخدم «مرتجع»:
+          يعيد الرؤوس إلى المخزون ويُبقي المبلغ المدفوع ظاهرًا كمستحق للعميل.
         </div>
       {% endif %}
 
@@ -314,6 +331,53 @@
           if (btn) {
             btn.disabled = false;
             btn.textContent = "إلغاء العملية";
+          }
+        });
+      });
+    })();
+
+    (function(){
+      const form = document.getElementById("returnTxForm");
+      if (!form) return;
+
+      form.addEventListener("submit", function(e){
+        e.preventDefault();
+
+        const ok = confirm("هل تريد عمل مرتجع كامل لهذه العملية؟ ستعود الرؤوس إلى المخزون، وأي مبلغ دُفع يظهر كمستحق للعميل.");
+        if (!ok) return;
+
+        const tokenInput = form.querySelector("[name=csrfmiddlewaretoken]");
+        const btn = form.querySelector("button[type=submit]");
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "جارٍ عمل المرتجع...";
+        }
+
+        fetch(form.dataset.returnUrl, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "X-CSRFToken": tokenInput ? tokenInput.value : "",
+            "X-Requested-With": "XMLHttpRequest"
+          }
+        })
+        .then(async function(response){
+          let payload = {};
+          try {
+            payload = await response.json();
+          } catch (err) {}
+
+          if (!response.ok || !payload.ok) {
+            throw new Error(payload.error || "تعذر عمل المرتجع.");
+          }
+
+          window.location.href = payload.preview_url || window.location.href;
+        })
+        .catch(function(err){
+          alert(err.message || "تعذر عمل المرتجع.");
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "↩ مرتجع";
           }
         });
       });

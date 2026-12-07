@@ -803,6 +803,23 @@ def _has_posted_return(tx: Transaction) -> bool:
     return tx.return_txs.filter(status=TransactionStatus.POSTED).exists()
 
 
+def reversal_options(tx: Transaction) -> dict:
+    """
+    ما يمكن عرضه للمستخدم على العملية: إلغاء أو مرتجع.
+    نفس قواعد cancel_transaction و create_return (عدا فحص الرصيد الذي يتم عند التنفيذ).
+    """
+    posted = tx.status == TransactionStatus.POSTED
+    returned = (not tx.is_return) and _has_posted_return(tx)
+    sale_with_payments = (
+        tx.tx_type == TransactionType.SALE and not tx.is_return and _has_payments(tx)
+    )
+    return {
+        "can_cancel": posted and not returned and not sale_with_payments,
+        "can_return": posted and not tx.is_return and not returned,
+        "cancel_blocked_by_payments": posted and not returned and sale_with_payments,
+    }
+
+
 @stock_writer
 def cancel_transaction(*, farm, tx_id) -> Transaction:
     """يلغي عملية مرحّلة بعد قفل المنشأة والتأكد من أن الرصيد لن يصبح سالبًا."""

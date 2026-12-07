@@ -832,3 +832,49 @@ class ReturnSettlesReceivableTests(_Base):
         new_tx, created = self.sell(2, paid_amount="0", **self.CREDIT)  # 2000 ≤ 2500
         self.assertTrue(created)
         self.assertEqual(new_tx.amount_due, Decimal("2000.00"))
+
+
+class PreviewButtonsTests(_Base):
+    """صفحة معاينة العملية تعرض الإلغاء أو المرتجع حسب نفس قواعد الخدمة."""
+
+    def setUp(self):
+        self.user.user_permissions.add(
+            *Permission.objects.filter(
+                content_type__app_label="transactions",
+                codename__in=["change_transaction", "add_transaction", "view_transaction"],
+            )
+        )
+        self.client.force_login(self.user)
+
+    def page(self, tx):
+        r = self.client.get(f"/reports/tx/{tx.id}/")
+        self.assertEqual(r.status_code, 200)
+        return r.content.decode("utf-8")
+
+    def test_cash_sale_shows_return_not_cancel(self):
+        self.buy(10)
+        tx, _ = self.sell(2)
+        html = self.page(tx)
+        self.assertNotIn('id="cancelTxForm"', html)
+        self.assertIn('id="returnTxForm"', html)
+        self.assertIn("لا يمكن إلغاؤها", html)
+
+    def test_unpaid_credit_sale_shows_cancel_and_return(self):
+        self.buy(10)
+        tx, _ = self.sell(2, payment_mode=PaymentMode.CREDIT, paid_amount="0",
+                          customer_name="محمد", customer_phone="0551234567")
+        html = self.page(tx)
+        self.assertIn('id="cancelTxForm"', html)
+        self.assertIn('id="returnTxForm"', html)
+        self.assertNotIn("لا يمكن إلغاؤها", html)
+
+    def test_returned_sale_and_return_itself(self):
+        self.buy(10)
+        tx, _ = self.sell(2)
+        ret = services.create_return(farm=self.farm, user=self.user, tx_id=tx.id)
+        html = self.page(tx)
+        self.assertNotIn('id="cancelTxForm"', html)
+        self.assertNotIn('id="returnTxForm"', html)
+        html = self.page(ret)
+        self.assertIn('id="cancelTxForm"', html)   # المرتجع نفسه يُلغى
+        self.assertNotIn('id="returnTxForm"', html)

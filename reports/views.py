@@ -9,6 +9,7 @@ from django.utils import timezone
 
 from accounts.models import FarmMembership, Profile
 from transactions.models import Transaction, TransactionLine, TransactionStatus, TransactionType
+from transactions.services import reversal_options
 
 from .pdf_fonts import register_arabic_fonts
 from .pdf_utils import summary_pdf_bytes, transaction_pdf_bytes
@@ -298,7 +299,7 @@ def tx_preview(request, tx_id: int):
     return render(
         request,
         "reports/tx_preview.html",
-        {"tx": tx, "line": tx.lines.first()},
+        {"tx": tx, "line": tx.lines.first(), **reversal_options(tx)},
     )
 
 
