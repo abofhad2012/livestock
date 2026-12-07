@@ -22,3 +22,6 @@ _archive/
 
 # OS noise
 .DS_Store
+# local Claude Code settings and secret-handling scripts (never commit)
+.claude/
+scripts/check_wa_token.ps1
