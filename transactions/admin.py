@@ -81,7 +81,7 @@ def _admin_payment_farm_ids(user):
             user=user,
             is_active=True,
             farm__is_active=True,
-            role__in=[UserRole.OWNER, UserRole.ADMIN, UserRole.STAFF],
+            role__in=[UserRole.OWNER, UserRole.ADMIN, UserRole.STAFF, UserRole.ACCOUNTANT],
         ).values_list("farm_id", flat=True)
     )
 

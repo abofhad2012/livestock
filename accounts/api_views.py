@@ -1,5 +1,4 @@
 from django.contrib.auth import authenticate, get_user_model
-from django.contrib.auth.models import Group, Permission
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
@@ -12,23 +11,12 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from accounts.models import FarmMembership, Profile, UserRole
+from accounts.roles import ensure_operators_group
 from core.models import Farm
 
 
 def _ensure_operators_group():
-    group, _ = Group.objects.get_or_create(name="Operators")
-
-    perms = Permission.objects.filter(
-        content_type__app_label__in=[
-            "transactions",
-            "reports",
-            "herd",
-            "core",
-        ]
-    )
-
-    group.permissions.set(perms)
-    return group
+    return ensure_operators_group()
 
 
 def _get_farm_for_user(user):

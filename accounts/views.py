@@ -1,6 +1,5 @@
 from django.contrib import messages
 from django.contrib.auth import login
-from django.contrib.auth.models import Group, Permission
 from django.db import IntegrityError, transaction
 from django.shortcuts import redirect, render
 from django.views.decorators.http import require_http_methods
@@ -9,22 +8,11 @@ from core.models import Farm
 
 from .forms import RegisterForm
 from .models import FarmMembership, Profile, UserRole
+from .roles import ensure_operators_group
 
 
 def _ensure_operators_group():
-    group, _ = Group.objects.get_or_create(name="Operators")
-
-    perms = Permission.objects.filter(
-        content_type__app_label__in=[
-            "transactions",
-            "reports",
-            "herd",
-            "core",
-        ]
-    )
-
-    group.permissions.set(perms)
-    return group
+    return ensure_operators_group()
 
 
 @require_http_methods(["GET", "POST"])

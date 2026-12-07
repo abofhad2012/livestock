@@ -178,7 +178,10 @@
   function setTab(name) {
     if (!panels.length) return;
 
-    const safeName = panelByName.has(name) ? name : "purchase";
+    // التبويبات الظاهرة فقط (المحاسب لا يرى البيع والشراء)
+    const allowed = tabs.map((t) => t.getAttribute("data-tab")).filter((n) => panelByName.has(n));
+    const fallback = allowed[0] || (panels[0] && panels[0].getAttribute("data-panel"));
+    const safeName = allowed.includes(name) ? name : fallback;
 
     if (tabs.length) {
       tabs.forEach((t) => t.classList.toggle("active", t.getAttribute("data-tab") === safeName));
@@ -698,6 +701,6 @@
 
   // ---------- init ----------
   const hash = (location.hash || "").replace("#", "");
-  setTab(hash || "purchase");
+  setTab(hash);
   refreshStock();
 })();
