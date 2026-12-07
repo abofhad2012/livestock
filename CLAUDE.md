@@ -28,6 +28,15 @@
 .venv/Scripts/python.exe -m ruff check <الملفات المعدلة>
 ```
 
+اختبارات التزامن (`transactions/test_concurrency.py`) تُتخطى على SQLite وتعمل على PostgreSQL فقط:
+
+```bash
+docker run -d --name livestock-pg-test -e POSTGRES_USER=livestock -e POSTGRES_PASSWORD=localtest \
+  -e POSTGRES_DB=livestock -p 127.0.0.1:5433:5432 postgres:16-alpine
+DATABASE_URL=postgres://livestock:localtest@127.0.0.1:5433/livestock .venv/Scripts/python.exe manage.py test --noinput
+docker rm -f livestock-pg-test
+```
+
 على Windows: إذا ظهر خطأ ترميز عند طباعة العربية فاستخدم `PYTHONIOENCODING=utf-8`.
 ملفات PowerShell التي فيها عربية تُحفظ بترميز UTF-8 **مع BOM**، وإلا يفشل تشغيلها في PowerShell 5.1.
 
