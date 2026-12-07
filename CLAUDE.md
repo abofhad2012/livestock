@@ -33,8 +33,9 @@
 
 ```powershell
 docker run -d --name livestock-pg-test -e POSTGRES_USER=livestock -e POSTGRES_PASSWORD=localtest -e POSTGRES_DB=livestock -p 127.0.0.1:5433:5432 postgres:16-alpine
-# انتظر حتى يقبل PostgreSQL الاتصال عبر TCP (الخادم المؤقت أثناء التهيئة لا يستمع على TCP)
-do { Start-Sleep -Seconds 1; docker exec livestock-pg-test pg_isready -h 127.0.0.1 -U livestock -q } until ($LASTEXITCODE -eq 0)
+# انتظر حتى يقبل PostgreSQL الاتصال عبر TCP (الخادم المؤقت أثناء التهيئة لا يستمع على TCP)، بحد 60 ثانية
+$n = 0; do { Start-Sleep -Seconds 1; $n++; docker exec livestock-pg-test pg_isready -h 127.0.0.1 -U livestock -q } until ($LASTEXITCODE -eq 0 -or $n -ge 60)
+if ($LASTEXITCODE -ne 0) { throw "PostgreSQL لم يبدأ: تأكد أن Docker Desktop يعمل" }
 $env:DATABASE_URL = "postgres://livestock:localtest@127.0.0.1:5433/livestock"
 .venv\Scripts\python.exe manage.py test --noinput
 Remove-Item Env:DATABASE_URL

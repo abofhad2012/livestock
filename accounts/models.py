@@ -6,6 +6,7 @@ class UserRole(models.TextChoices):
     OWNER = "OWNER", "مالك"
     ADMIN = "ADMIN", "مدير"
     STAFF = "STAFF", "موظف"
+    ACCOUNTANT = "ACCOUNTANT", "محاسب"
     VIEWER = "VIEWER", "مشاهد"
 
 

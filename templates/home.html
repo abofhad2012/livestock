@@ -329,11 +329,16 @@
 
         <!-- Tabs -->
         <div class="tabs">
+          {% if not user.is_authenticated or perms.transactions.add_transaction %}
           <button class="tab active" type="button" data-tab="purchase">شراء</button>
           <button class="tab" type="button" data-tab="sale">بيع</button>
-          <button class="tab" type="button" data-tab="collections">تحصيل</button>
+          {% endif %}
+          {% if not user.is_authenticated or perms.transactions.view_transaction %}
+          <button class="tab{% if user.is_authenticated and not perms.transactions.add_transaction %} active{% endif %}" type="button" data-tab="collections">تحصيل</button>
+          {% endif %}
         </div>
 
+        {% if not user.is_authenticated or perms.transactions.add_transaction %}
         <!-- PURCHASE -->
         <section id="purchase" class="op-card" data-panel="purchase">
           <div class="op-title">
@@ -499,6 +504,8 @@
           </div>
         </section>
 
+        {% endif %}
+
         <!-- COLLECTIONS / AGING -->
         <section id="collections" class="op-card" data-panel="collections" style="display:none; margin-top:14px;">
           <div class="row" style="margin-bottom: 8px;">
@@ -547,6 +554,7 @@
   const purchaseSection = document.getElementById("purchase");
   const saleSection = document.getElementById("sale");
 
+  // المحاسب لا يرى البيع والشراء: لا شيء لعرضه هنا
   if (!purchaseSection || !saleSection) return;
 
   function showPanel(panelName, scrollToPanel = true) {
