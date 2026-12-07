@@ -1,7 +1,7 @@
 from django.contrib import messages
 from django.contrib.auth import login
 from django.contrib.auth.models import Group, Permission
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.shortcuts import redirect, render
 from django.views.decorators.http import require_http_methods
 
@@ -42,7 +42,13 @@ def register(request):
             user.is_active = True
             user.is_staff = False
             user.is_superuser = False
-            user.save()
+            try:
+                with transaction.atomic():
+                    user.save()
+            except IntegrityError:
+                # تسجيل متزامن بنفس الاسم سبق هذا الطلب
+                form.add_error("username", "اسم المستخدم مستخدم من قبل.")
+                return render(request, "registration/register.html", {"form": form})
 
             farm = Farm.objects.create(
                 name=form.cleaned_data["farm_name"],

@@ -1,3 +1,5 @@
+from unittest import mock
+
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.test import TestCase
@@ -155,3 +157,38 @@ class AuthApiTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["ok"])
         self.assertFalse(Token.objects.filter(key=token.key).exists())
+
+
+class SignupRaceTests(TestCase):
+    """تسجيلان متزامنان بنفس الاسم: الخاسر يرى رد «الاسم موجود» لا خطأ خادم."""
+
+    password = "S3cure-Pass-2026!"
+
+    def setUp(self):
+        get_user_model().objects.create_user(username="racer", password=self.password)
+
+    def test_api_register_integrity_error_returns_duplicate_response(self):
+        # نحاكي سباقًا: الفحص المسبق لا يرى المستخدم، ثم يرفض القيد الحفظ
+        with mock.patch("django.db.models.query.QuerySet.exists", return_value=False):
+            response = self.client.post(
+                "/api/auth/register/",
+                data={"username": "racer", "password": self.password, "farm_name": "مزرعة"},
+                content_type="application/json",
+            )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "username already exists")
+        self.assertEqual(Farm.objects.count(), 0)
+        self.assertEqual(get_user_model().objects.filter(username="racer").count(), 1)
+
+    def test_web_register_integrity_error_shows_form_error(self):
+        with mock.patch("django.db.models.query.QuerySet.exists", return_value=False):
+            response = self.client.post(
+                "/accounts/register/",
+                data={
+                    "username": "racer", "email": "r@example.com", "full_name": "x",
+                    "farm_name": "مزرعة", "password1": self.password, "password2": self.password,
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "اسم المستخدم مستخدم من قبل.")
+        self.assertEqual(Farm.objects.count(), 0)

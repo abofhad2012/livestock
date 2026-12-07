@@ -2,7 +2,7 @@ from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.models import Group, Permission
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 
 from rest_framework import status
 from rest_framework.authentication import TokenAuthentication
@@ -124,9 +124,14 @@ def register(request):
     except ValidationError as exc:
         return Response({"ok": False, "errors": list(exc.messages)}, status=status.HTTP_400_BAD_REQUEST)
 
+    user.set_password(password)
     with transaction.atomic():
-        user.set_password(password)
-        user.save()
+        try:
+            with transaction.atomic():
+                # الفحص المسبق لا يمنع تسجيلين متزامنين بنفس الاسم؛ قيد القاعدة هو الحكم
+                user.save()
+        except IntegrityError:
+            return Response({"ok": False, "error": "username already exists"}, status=status.HTTP_400_BAD_REQUEST)
 
         farm = Farm.objects.create(
             name=farm_name,

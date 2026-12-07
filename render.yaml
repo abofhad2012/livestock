@@ -9,7 +9,9 @@ services:
     name: livestock
     runtime: python
     buildCommand: "bash build.sh"
-    startCommand: "python -m gunicorn livestock.asgi:application -k uvicorn.workers.UvicornWorker"
+    # WSGI: المشروع متزامن بالكامل؛ ASGI يشغّل كل العروض على خيط واحد ويسرّب اتصالات DB مع conn_max_age
+    # الخطة المجانية 512MB: عاملان × 4 خيوط، ومهلة أطول لتوليد PDF
+    startCommand: "python -m gunicorn livestock.wsgi:application --worker-class gthread --workers 2 --threads 4 --timeout 120"
     envVars:
       - key: DJANGO_SETTINGS_MODULE
         value: livestock.settings_production

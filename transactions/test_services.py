@@ -1047,3 +1047,49 @@ class ReturnReviewFixTests(_Base):
             pdf_utils.transaction_pdf_bytes(ret)
         self.assertIn("مرتجع بيع", titles)
         self.assertNotIn("فاتورة بيع", titles)
+
+
+class ReportConcurrencyReviewTests(_Base):
+    """مراجعة PR #4: لقطة واحدة للتقارير وحد أقصى لمدى الملخص."""
+
+    def test_summary_range_is_capped(self):
+        from reports.views import SUMMARY_MAX_DAYS, _build_summary_data
+
+        today = timezone.localdate()
+        data = _build_summary_data(self.user, today - timedelta(days=3000), today)
+        self.assertEqual((data["date_to"] - data["date_from"]).days, SUMMARY_MAX_DAYS)
+
+    def test_snapshot_sets_repeatable_read_on_postgresql(self):
+        from contextlib import nullcontext
+
+        from reports import views as report_views
+
+        fake = mock.MagicMock(vendor="postgresql", in_atomic_block=False)
+        cursor = fake.cursor.return_value.__enter__.return_value
+        with mock.patch.object(report_views, "connection", fake), \
+                mock.patch.object(report_views.transaction, "atomic", return_value=nullcontext()) as atomic:
+            with report_views.report_snapshot():
+                pass
+        atomic.assert_called_once()
+        cursor.execute.assert_called_once_with("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+
+    def test_snapshot_inside_existing_transaction_is_noop(self):
+        from reports import views as report_views
+
+        fake = mock.MagicMock(vendor="postgresql", in_atomic_block=True)
+        with mock.patch.object(report_views, "connection", fake):
+            with report_views.report_snapshot():
+                pass
+        fake.cursor.assert_not_called()
+
+    def test_report_views_still_work_under_snapshot(self):
+        from rest_framework.authtoken.models import Token
+
+        self.client.force_login(self.user)
+        self.buy(5)
+        for url in ("/reports/summary/", "/reports/summary/pdf/", "/reports/analytics/"):
+            r = self.client.get(url)
+            self.assertEqual(r.status_code, 200, url)
+        token, _ = Token.objects.get_or_create(user=self.user)
+        r = self.client.get("/api/reports/summary/", HTTP_AUTHORIZATION=f"Token {token.key}")
+        self.assertEqual(r.status_code, 200)
