@@ -28,6 +28,19 @@
 .venv/Scripts/python.exe -m ruff check <الملفات المعدلة>
 ```
 
+اختبارات التزامن (`transactions/test_concurrency.py`) تُتخطى على SQLite وتعمل على PostgreSQL فقط.
+تشغيلها من PowerShell بحاوية مؤقتة:
+
+```powershell
+docker run -d --name livestock-pg-test -e POSTGRES_USER=livestock -e POSTGRES_PASSWORD=localtest -e POSTGRES_DB=livestock -p 127.0.0.1:5433:5432 postgres:16-alpine
+# انتظر حتى يقبل PostgreSQL الاتصال عبر TCP (الخادم المؤقت أثناء التهيئة لا يستمع على TCP)
+do { Start-Sleep -Seconds 1; docker exec livestock-pg-test pg_isready -h 127.0.0.1 -U livestock -q } until ($LASTEXITCODE -eq 0)
+$env:DATABASE_URL = "postgres://livestock:localtest@127.0.0.1:5433/livestock"
+.venv\Scripts\python.exe manage.py test --noinput
+Remove-Item Env:DATABASE_URL
+docker rm -f livestock-pg-test
+```
+
 على Windows: إذا ظهر خطأ ترميز عند طباعة العربية فاستخدم `PYTHONIOENCODING=utf-8`.
 ملفات PowerShell التي فيها عربية تُحفظ بترميز UTF-8 **مع BOM**، وإلا يفشل تشغيلها في PowerShell 5.1.
 
